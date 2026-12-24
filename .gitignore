@@ -22,3 +22,27 @@ dm/gfx/tests/t_framegen*.dSYM/
 .coverage
 .coverage.*
 /coverage.json
+
+# Keep local game inputs, signing material and test results private.
+/private-input/
+/dump/
+**/[Ee]xe[Ff][Ss]/
+**/[Rr]om[Ff][Ss]/
+*.ipa
+*.ipa.idx
+*.nsp
+*.xci
+*.nsz
+*.xcz
+*.nca
+*.tik
+*.keys
+*.p12
+*.mobileprovision
+*.ips
+*.log
+.env
+.env.*
+*.nacp
+*.npdm
+*.img

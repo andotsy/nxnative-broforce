@@ -102,16 +102,28 @@ static void aoc_locate(void) {
 // Why a slim build found no usable game files: the verdict on Documents/romfs.img (the first of romfs_document_images), in the log and for the screen (front_ios_boot_message). NULL when the build has no romfs.id
 static char g_boot_message[640];
 const char *front_ios_boot_message(void) { return g_boot_message[0] ? g_boot_message : NULL; }
-// Why this device cannot run the games: its GPU has no BC texture formats, which the games' textures use and the host does not decompress (dm/gfx/tex/README.md; the A16 and older,
-// GitHub issue #704), so the screen says so instead of Metal aborting at the game's first BC texture. NULL on a supported device. Called by startGame (front_ios.m) once the launcher has set
-// its switches: this makes the process's first Metal device, and Metal reads MTL_HUD_ENABLED then; checked at launch, it kept the launcher's Performance HUD off (GitHub issue #840)
+// Validate the active renderer before the game view starts. Legacy NVN
+// transcodes BC1-3 to ASTC and decompresses the other BC formats.
 const char *front_ios_device_check(void) {
     static char msg[320]; static int done;
     if (done++) return msg[0] ? msg : NULL;
     id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();   // the system default device, the one the graphics layers take (mtl_init repeats this check for the other routes)
+#if TARGET_OS_IPHONE && !defined(DM_NVN_MODERN_RENDERER)
+    if (gpu && [gpu supportsFamily:MTLGPUFamilyApple3]) {
+        fprintf(stderr,
+#if DM_GAME_PROGRAM_ID == 0x010060A00B53C000ull
+                "Broforce | "
+#endif
+                "legacy NVN | GPU %s | argument buffers tier %d | iOS 15 BC fallback enabled\n",
+                gpu.name.UTF8String, gpu.argumentBuffersSupport == MTLArgumentBuffersTier1 ? 1 : 2);
+        return NULL;
+    }
+    snprintf(msg, sizeof msg, "Legacy NVN needs an Apple family 3 or newer Metal device.");
+#else
     if (gpu.supportsBCTextureCompression) return NULL;
     snprintf(msg, sizeof msg, "This device's GPU (%s) cannot read BC-compressed textures, which the games use. It needs an iPhone 15 Pro or newer (A17 Pro chip or later) or an iPad with an M1 chip or later.",
              gpu ? gpu.name.UTF8String : "no Metal device");
+#endif
     fprintf(stderr, "[RED] boot: %s\n", msg);
     return msg;
 }
@@ -185,6 +197,9 @@ static int boot_env(void) {
     if ([fm fileExistsAtPath:pso]) setenv("DM_PSO_BUNDLE", pso.fileSystemRepresentation, 0);
     chdir(doc.fileSystemRepresentation);
     g_argv[0] = strdup("dmhost"); g_argv[1] = strdup(dm.fileSystemRepresentation); g_argc = 2;
+    // Try the game's reservation before UIKit and the renderer fragment the VA.
+    extern void dm_broforce_early_memory(void);
+    dm_broforce_early_memory();
     dm_host_preload_start(g_argc, g_argv);   // Module tables / relocation / takeover run early in the background, in parallel with UIKit startup (and the launcher: the settings it sets are read when the game starts)
     return 1;
 }

@@ -9,7 +9,6 @@
 #include <sys/mman.h>
 #include <errno.h>
 #include <unistd.h>
-#include <unistd.h>
 #include <sched.h>
 #include <time.h>
 #include <stdatomic.h>
@@ -17,13 +16,13 @@
 
 // Reserve one whole block of guest address space, partitioned the Horizon way (address values are the real addresses returned by the host's mmap).
 // It only takes address space, not memory.
-// Size 5 GB: the game needs the first 1 GB (alias region, stacks) + one whole heap block (application memory pool of 3285 MiB, see APP_POOL below),
-// about 4.2 GB in total; on iOS without the "extended virtual addressing" entitlement a single reservation can be at most 6 GB
-// (read on a real device: 6 GB succeeds, 7 GB fails), so it cannot be made any wider --
-// with an 8 GB reservation, builds from developer accounts that cannot sign that entitlement (free accounts) would exit at this step.
-#define RESERVE DM_GAME_MEM_RESERVE   // SMBW: the heap needs only 1.47 GB, so the block stays at 5 GB (the total proven on a real device; a single 6 GB block can be reserved, but Metal etc. still need address space)
-static uint8_t *g_as;              // ASLR region base = the whole block
-static size_t g_reserve;           // its size: RESERVE, or more with a DM_ALIAS_SIZE alias region
+// Keep the profile's memory budget unless initialization chooses a smaller one.
+// The SVC dispatcher reads these only after pthread_once completes.
+#define RESERVE DM_GAME_MEM_RESERVE
+static uint8_t *g_as;
+static size_t g_reserve;
+static uint64_t g_app_pool = DM_GAME_APP_POOL;
+#define APP_POOL g_app_pool
 static uint8_t *g_heap; static _Atomic size_t g_heap_cur; static size_t g_heap_cap;
 // The address range lies entirely within the currently opened (readable and writable) part of the guest heap: such reads need no kernel trap to check, memcpy directly (used where guest memory is read every tick, such as diag.c tk_rd)
 int dm_guest_heap_readable(uint64_t a, size_t n) { uint64_t b = (uint64_t)(uintptr_t)g_heap; size_t cur = g_heap_cur; return g_heap && a >= b && n <= cur && a - b <= cur - n; }
@@ -44,6 +43,11 @@ int dm_guest_as_contains(uintptr_t a) { uintptr_t b = (uintptr_t)g_as; return g_
 
 static void *alias_windows_thread(void *arg);
 static void *regions_thread(void *arg);
+// Broforce uses a direct SDK heap on this profile. Its budget is published
+// exactly once, after the reservation succeeds. The file mapping is delayed
+// until SetHeapSize, after Play. Other profiles follow their original path.
+static int bf_layout_selected;
+#include "guest_heap_backing.inc"
 static void mem_init_once(void) {
     size_t pg = (size_t)getpagesize();
     if (RESERVE < 0x10000000 || DM_GAME_MEM_ALIAS > RESERVE - 0x10000000 ||
@@ -54,23 +58,70 @@ static void mem_init_once(void) {
     // a game reserves unchanged, for measuring its address regions on the Mac (the NSP script's heap check); an iPhone has no room for more than the profile's
     size_t alias = DM_GAME_MEM_ALIAS; const char *as = getenv("DM_ALIAS_SIZE");
     if (as && *as) { alias = (size_t)strtoull(as, NULL, 0); if (alias < 0x10000000 || (alias & (pg - 1))) die("DM_ALIAS_SIZE %s: at least 256 MB, in whole host pages", as); }
-    g_reserve = RESERVE - DM_GAME_MEM_ALIAS + alias;
-    g_as = mmap(NULL, g_reserve, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (g_as == MAP_FAILED) {
-        int error = errno;
-        die("reserve guest AS: requested %#llx bytes (alias %#llx, other partitions %#llx), errno %d: %s",
-            (unsigned long long)g_reserve, (unsigned long long)alias,
-            (unsigned long long)(RESERVE - DM_GAME_MEM_ALIAS), error, strerror(error));
+    const size_t mib = (size_t)1 << 20;
+    const size_t original = RESERVE - DM_GAME_MEM_ALIAS + alias;
+    if (original < alias) die("guest AS size overflow");
+    const int adaptive = DM_GAME_PROGRAM_ID == UINT64_C(0x010060A00B53C000) &&
+        DM_GAME_SYS_RESOURCE == 0 && original == 4096 * mib && alias == 256 * mib &&
+        DM_GAME_MEM_STACK == 256 * mib && DM_GAME_APP_POOL == 3285 * mib &&
+        DM_GAME_MEM_USED == 90 * mib && !(as && *as);
+    // Preserve the exact profile on the first attempt. Only Broforce's SDK 5
+    // layout uses these fallbacks. Its modules already live in the host image
+    // and it does not request Horizon virtual address memory. Bound the unused
+    // prefix and alias region first, keeping at least 128 MiB for thread stacks.
+    // Units are MiB. Use smaller steps at the low end of the search.
+    static const struct { unsigned total, prefix, alias, stack; } smaller[] = {
+        {3840,128,128,256}, {3584,64,64,128}, {3456,64,64,128},
+        {3328,64,64,128}, {3200,64,64,128}, {3072,64,64,128},
+        {2944,64,64,128}, {2816,64,64,128}, {2688,64,64,128},
+        {2560,64,64,128}, {2432,64,64,128}, {2304,64,64,128},
+        {2176,64,64,128}, {2048,64,64,128}, {1920,64,64,128},
+        {1792,64,64,128}, {1664,64,64,128},
+        {1536,64,64,128}, {1408,64,64,128}, {1280,64,64,128},
+        {1152,64,64,128}, {1024,64,64,128}, {960,32,32,128},
+        {896,32,32,128}, {832,32,32,128}, {768,32,32,128},
+        {704,32,32,128}, {640,32,32,128}, {576,32,32,128}, {512,32,32,128}
+    };
+    const size_t count = adaptive ? 1 + sizeof smaller / sizeof smaller[0] : 1;
+    for (size_t i = 0; i < count; ++i) {
+        const size_t total = i ? smaller[i-1].total * mib : original;
+        const size_t prefix = i ? smaller[i-1].prefix * mib : 256 * mib;
+        const size_t aliases = i ? smaller[i-1].alias * mib : alias;
+        const size_t stacks = i ? smaller[i-1].stack * mib : DM_GAME_MEM_STACK;
+        if ((total | prefix | aliases | stacks) & (pg - 1) ||
+            prefix > total || aliases > total - prefix || stacks > total - prefix - aliases)
+            die("invalid memory layout at attempt %zu", i + 1);
+        const size_t heap = total - prefix - aliases - stacks;
+        const uint64_t pool = i && heap < DM_GAME_APP_POOL ? heap : DM_GAME_APP_POOL;
+        if (adaptive) {
+            if (pool <= DM_GAME_MEM_USED || pool > heap) die("invalid Broforce memory budget");
+            LOG("[mem] Broforce attempt %zu/%zu reserve=%zu MiB", i + 1, count, total / mib);
+        }
+        // One reservation, made before exposing any address or size to the
+        // guest. Keep the first success in place, without a second mmap.
+        uint8_t *block = mmap(NULL, total, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (block == MAP_FAILED) {
+            const int error = errno;
+            if (adaptive)
+                LOG("[mem] rejected %zu MiB errno=%d (%s)", total / mib, error, strerror(error));
+            if (error == ENOMEM && i + 1 < count) continue;
+            die("reserve guest AS: requested %#llx bytes (alias %#llx, other partitions %#llx), errno %d: %s",
+                (unsigned long long)total, (unsigned long long)aliases,
+                (unsigned long long)(total - aliases), error, strerror(error));
+        }
+        g_reserve = total;
+        g_alias = block + prefix; g_alias_cap = aliases;
+        g_stack = g_alias + aliases; g_stack_cap = stacks;
+        g_heap = g_stack + stacks; g_heap_cap = heap;
+        g_app_pool = pool;
+        bf_layout_selected = adaptive;
+        g_as = block;
+        if (adaptive)
+            LOG("[mem] Broforce selected reserve=%zu MiB pool=%llu MiB used=%llu MiB prefix=%zu MiB alias=%zu MiB stack=%zu MiB heap_region=%zu MiB",
+                total / mib, (unsigned long long)(pool / mib), (unsigned long long)(DM_GAME_MEM_USED / mib),
+                prefix / mib, aliases / mib, stacks / mib, heap / mib);
+        break;
     }
-    // Fixed partition (all inside the reserved block): alias 2.875 GB, stack 256 MB, heap the remaining 1.625 GB.
-    // In newer SDKs the AddressRegionManager always takes 0x3fe00000 (~1 GB) at the start of the alias region as its node area (sdk 0x134728) before handing out regions; with a 512 MB alias region the very first AllocateAddressRegion fails (0x1803).
-    // SMBW also defines a 1792000 KB (1.75 GB) VirtualAddressMemory in HeapDef (System/HeapSize): it is subtracted from the memory pool before the heap is opened (SetHeapSize asks for only 0x5be00000),
-    //   and resource loading then MapPhysicalMemory's into the alias region after the node area on demand. With a 1.25 GB alias region only about 256 MB was left there, and 3 MB-class layout archives (WipeCourseIn / WipeWarp)
-    //   got no address, were skipped, and crashed on a null pointer when used (main +0x373e04). So alias = node area + 1.75 GB + slack; the heap needs only 1.47 GB, and 2.625 GB is plenty.
-    // The alias and stack sizes come from the game profile (mem_alias / mem_stack), the heap takes the rest; Mario: alias 0xB8000000, stack 0x10000000 → stack at +0xC8000000, heap at +0xD8000000
-    g_alias = g_as + 0x10000000; g_alias_cap = alias;
-    g_stack = g_alias + g_alias_cap; g_stack_cap = DM_GAME_MEM_STACK;
-    g_heap  = g_stack + g_stack_cap; g_heap_cap  = g_reserve - (size_t)(g_heap - g_as);
     if (!(g_alias_bits = calloc((g_alias_cap >> 18) + 1, sizeof *g_alias_bits))) die("alias region page bitmap calloc");
     if (!(g_alias_exposed = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_exposed))) die("alias exposure bitmap calloc");
     LOG("guest AS %p +%#llx  heap %p alias %p stack %p", g_as, (unsigned long long)g_reserve, g_heap, g_alias, g_stack);
@@ -84,11 +135,20 @@ static void mem_init(void) {
     pthread_once(&once, mem_init_once);
 }
 
+void dm_broforce_early_memory(void) {
+#if TARGET_OS_IPHONE
+    if (DM_GAME_PROGRAM_ID == UINT64_C(0x010060A00B53C000) && !DM_GAME_SYS_RESOURCE) {
+        LOG("[mem] early reservation before host preload, EVA requested, headroom=%llu MiB",
+            (unsigned long long)(os_proc_available_memory() >> 20));
+        mem_init();
+    }
+#endif
+}
+
 // Application memory pool = the 3285 MB the Switch (4 GB model) gives applications. At startup (main+0x1b66160) the game sets the whole total reported by QueryMemoryInfo as the heap, retrying with 2 MB less on failure,
 // and hands the whole block to its own StandardAllocator (main+0x32137a0) -- so heap size = pool − image footprint, it has only as much as the host reports.
 // Previously 3 GB was reported here and SetHeapSize never failed: the heap was about 150 MB smaller than on the real device, at the run entry peak the main heap had only about 18 MB left, and under high local load a timing shift made a 128 KB request return null,
 // which the guest writes to without a null check (CRASH main+0x1b36138, re-verified after merge with inv_tap).
-#define APP_POOL DM_GAME_APP_POOL   // game profile app_pool (Mario 0xCD500000)
 static size_t image_bytes(void) { size_t n = 0; for (int i = 0; i < g_nmod; i++) if (!g_mod[i].nro) n += g_mod[i].size;   // an NRO lives in memory the game allocated (its image and bss buffers)
     return (n + 0x1fffff) & ~(size_t)0x1fffff; }
 // Giant bss (modules with the patch area before the base, patch_nso.py FAR): the image bytes beyond the file part. Used memory was reported as "heap + 64 MB", where the 64 MB covers ordinary modules' code and data (Mario's two modules are about 74 MB together,
@@ -513,11 +573,19 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             pthread_mutex_unlock(&g_map_lock); regs[0] = 0x10801; return 0;
         }
         int rc = 0;
-        if (size > g_heap_cur) rc = mprotect(g_heap + g_heap_cur, size - g_heap_cur, PROT_READ | PROT_WRITE);
+        if (size > previous) {
+            uint64_t room = 0;
+#if TARGET_OS_IPHONE
+            if (bf_layout_selected) room = os_proc_available_memory();
+#endif
+            rc = bf_layout_selected ? bf_heap_open(g_heap + previous, size - previous, APP_POOL, room)
+                                    : mprotect(g_heap + previous, size - previous, PROT_READ | PROT_WRITE);
+        }
         else if (size < g_heap_cur) (void)guest_release((uintptr_t)g_heap + size, (uintptr_t)g_heap + g_heap_cur);
         if (rc) die("SetHeapSize mprotect failed: req=%#zx errno=%d", size, errno);
         if (g_flag.svc) LOG("SetHeapSize %#zx -> base %p mprotect=%d errno=%d", size, g_heap, rc, errno);
-        else if (size > g_heap_cur) LOG("[mem] heap %.2f GB (heap region %.2f GB)", size / 1073741824.0, g_heap_cap / 1073741824.0);
+        else if (size > g_heap_cur) LOG("[mem] heap %.2f GB (heap region %.2f GB), granted=%zu MiB",
+            size / 1073741824.0, g_heap_cap / 1073741824.0, size >> 20);
         g_heap_cur = size;
         pthread_mutex_unlock(&g_map_lock);
         regs[0] = 0; regs[1] = (uint64_t)g_heap; return 0;

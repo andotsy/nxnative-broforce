@@ -5,6 +5,10 @@
 #include <dlfcn.h>
 #include <time.h>
 
+#if DM_GAME_PROGRAM_ID == UINT64_C(0x010060A00B53C000)
+#include "broforce_upload_trace.inc"
+#endif
+
 // ---------- Unimplemented imports: named stubs (the statically assembled stub table in entry.S, the k-th = movz x9,#k; b unimpl_entry) ----------
 #define MAX_STUB 4096                 // Matches the .rept count in entry.S
 static unsigned g_nstub;

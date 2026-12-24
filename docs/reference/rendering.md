@@ -802,6 +802,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Found on:** [Metroid Dread](../../dm/games/010093801237C000/README.md): the combinations it uses are (program, 0x3), (null, 0x2), (null, 0x7). [13 Sentinels: Aegis Rim](../../dm/games/01003FC01670C000/README.md) builds one program per GLSLC output and pairs them only through these composites ([Single-stage programs paired with a cover](shaders.md#single-stage-programs-paired-with-a-cover)).
 - **Note:** pass dumps print a `Z` line wherever a draw is dropped (no program, no pipeline, empty scissor, both faces culled, no render pass). That is how this one was found: 144 `Z … draw skipped: no program bound` lines in a frame whose G-buffer pass had draws but stayed black.
 
+### Legacy graphics program unbinding
+
+- **Symptom:** The legacy renderer faults in `bind_stages` at address `0x30` while processing `OP_BIND_PROGRAM` with a null program and mask `0x1c`.
+- **Cause:** The check for stages supplied by a partial shader program reads `p->sd[2].control` when the program is null. The null argument requests an explicit unbind.
+- **Fix:** Clear each selected stage when the program is null. For a supplied program, replace only the selected stages it provides. Rebuild the effective program from the resulting bindings.
+- **Found on:** Broforce 1.1.3167, iPad profile `010060A00B53C000`. The first mask clears geometry and tessellation, leaving the separately bound vertex and fragment stages active.
+
 ### Composite program taken again after a replay state restore
 
 - **Symptom:** `[RED] failed to create render pipeline (vertex 790573a52b9c5053_b fragment f39fb42850f50ecd_b): Fragment input(s) user(locn0),user(locn1) … not written by vertex shader`, once on entering the first investigation; `texture type mismatch: shader declares a cube, texture is 2D` (a pixel shader run with another pair's bindings).
