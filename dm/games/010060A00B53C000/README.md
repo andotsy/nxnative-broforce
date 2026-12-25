@@ -6,10 +6,56 @@ This profile is tied to title ID `010060A00B53C000` and update `v327680`. Use th
 
 The host tries a 4096 MiB virtual reservation before graphics startup. Smaller layouts reduce the guest pool and keep at least 128 MiB of stack space. A successful reservation does not guarantee that the device can keep every page resident.
 
-By default, low memory headroom selects sparse file backing for the guest heap. The temporary file is unlinked after opening. The host falls back to anonymous pages if the backing is unavailable or would leave less than 2 GiB free. Keep several GiB free on the device. The two requested memory entitlements are in [ios.entitlements](ios.entitlements).
+By default, low memory headroom selects sparse file backing for the guest heap. The temporary file is unlinked after opening. The host falls back to anonymous pages if the backing is unavailable or would leave less than 2 GiB free. A 3,194 MiB heap needs at least 5,242 MiB available at launch, including the reserve. Check the `[mem] backing=` line to see which mode the host selected. The two requested memory entitlements are in [ios.entitlements](ios.entitlements).
 
 ## Graphics and audio
 
 The build uses the legacy renderer's `a10x` preset on the A10, handheld mode and 764 shader entries. The shader tables contain identifiers and translation metadata. The actual shaders are built from the local game. The CPU staging fallback tracks up to four upload rings with a combined 32 MiB limit. It releases them on shutdown, idle cleanup or resize after checking ownership.
 
 For a device check, start a level, pass the countdown and return to the launcher. Test sound before and after connecting a controller, then background and resume the app. The audio diagnostic reports the output port type and channel count. The app leaves output selection to iPadOS.
+
+## Testing render performance
+
+The handheld preset enables `DM_BROFORCE_FAST=1`. The legacy backend can draw from CPU-authored geometry while postponing the corresponding copies to the end of the render pass. It keeps ordered copies when the draw cannot be resolved safely. It can also reuse the same attachments across texture invalidations when no draw depends on earlier writes. The implementation adapts [indexed upload forwarding](https://github.com/seedds/nxnative/commit/9164462f1979f19498bb311cad77881b3d77b31f), [same-target continuation](https://github.com/seedds/nxnative/commit/c7e3d5c643f038644152fce5496c6059482b5eb0) and [the legacy scissor check](https://github.com/widmonstertony/nxnative/commit/d6c424e34257957c0494269d17aacc3134d73f40) to the A10 renderer.
+
+### Deferred geometry uploads
+
+Broforce often copies sprite data before binding its destination. On an A10, 276,527 of 284,938 copies rejected as unbound matched a vertex buffer at the next draw. The next draw must still validate the range before it can use the upload source.
+
+With `DM_BROFORCE_DEFER_GEOMETRY=1`, the legacy renderer can hold these copies in the same 32-entry queue as pre-bound uploads. At a direct indexed draw, every new destination must resolve to a vertex or index range. A partial upload requires a bounded index check when the vertex binding is wider than the copied range. An incompatible draw, conflicting copy, ordering barrier or pass end drains the queue in order. Set `DM_BROFORCE_DEFER_GEOMETRY=0` to compare against the pre-bound path while keeping the other optimizations.
+
+The Mac Metal test binds twelve successive vertex and index pairs after copying them. It verifies one pass with deferred geometry enabled, thirteen with it disabled, and the resulting pixels and destination bytes. The effect on frame pacing still needs device testing.
+
+### GPU write tracking
+
+With `DM_BROFORCE_WRITE_RANGES=1`, the renderer records the byte ranges of GPU writes until Metal signals completion. It checks both upload sources and CPU reads of index data. A write to another part of the same page can now leave the source eligible for forwarding. An overlap or incomplete tracking keeps the ordered copy. Set the flag to zero to compare with the page check.
+
+With tracing enabled, `[bf-writes]` reports overlapping writes in the current submission (`current`) and earlier unfinished submissions (`inFlight`). `unknown` counts cases where the renderer could not prove that the source was safe. `clearAfterPage` counts sources that passed the range check after the page check would have blocked them. Use `lateDraws` and `samePass` in `[bf-defer]` to verify that the renderer actually submitted the draws.
+
+### Shader cache invalidation
+
+In two frames captured on an A10, 54 pairs of vertex and index uploads were followed by a barrier before the draw. All 54 draws reopened the same 1280 × 720 color target. The command trace omitted the barrier flags.
+
+The handheld preset enables `DM_BROFORCE_SHADER_BARRIER=1` with deferred geometry and byte-range tracking. While geometry is waiting, an eligible render pass can continue across a shader cache invalidation (`0x20`) or a combined shader and texture cache invalidation (`0x30`). The renderer refreshes argument bindings and rechecks the program, attachments, buffers and textures at the draw. An ordering bit, an unknown flag or an incompatible consumer still forces the pending copies to land.
+
+With tracing on, `[bf-barrier]` reports the observed masks while uploads are waiting. `shader`, `combined`, `texture` and `other` count commands. `kept` counts groups that crossed a shader invalidation, `samePassDraws` counts those used by a draw in that pass, and `flushed` counts the remaining outcomes. Set the switch to zero to compare with the original barrier handling.
+
+### Device measurements
+
+The on-device Metal drawable is capped at 1280 pixels wide to match the handheld picture. UIKit controls keep their native resolution. For a comparison at full display resolution, add `DM_BROFORCE_WIDTH=0` to the app's `Documents/env.txt`. For the original renderer and display resolution together, set `DM_BROFORCE_FAST=0`. Fully quit and relaunch after a change. Remove the override to restore the bundled preset.
+
+Compare the same active level with the same controller and display settings. In `Documents/log.txt`, compare the `timing up to frame` and `on-screen up to frame` lines over matching runs. Check GPU and frame-time p50 and p95 against 16.67 ms. The `[broforce]` counters report totals over the preceding frame span. `forwarded` counts draws using upload sources. `held` counts deferred copies. `fallback` counts indexed draws that required a pass boundary. Check for missing sprites or incorrect colors, especially during explosions.
+
+For upload diagnostics, set `DM_BROFORCE_TRACE_UPLOADS=1` with the fast path enabled, then fully quit and relaunch. The native renderer prints `[bf-upload] trace enabled` at startup. Each 300-frame window has one `[bf-reject]` line per first failed check. The `[bf-upload]` summary should show `accounted=1` when the rejected and held totals cover all copies.
+
+With tracing, look for `[bf-defer] draw-time geometry binding enabled`. The `[bf-defer]` summaries count provisional copies (`lateHeld`), copies matched at draw time (`lateMatched`) and copies drained before a match (`lateFlushed`). The `lateDraws` counter includes only indexed draws submitted to Metal with newly resolved data. `samePass` counts those submitted without reopening the pass. A draw can consume multiple uploads. `[bf-fallback]` lines give the first failed draw check. Rejections at copy time remain in `[bf-reject]`.
+
+For comparison with deferred geometry disabled, compare `unbound` with `nextIndex` and `nextVertex` to identify copies made before binding. The probe compares destination ranges with the previous index address, vertex bindings and vertex or fragment uniforms, then with the next draw's bindings. A match does not prove a shader read the data. Up to 32 rejected copies wait for a draw. `overflow` counts additional copies, and `expired` counts probes left at a command list or reporting boundary. The probe logs counts only. Set `DM_BROFORCE_TRACE_UPLOADS=0` to disable it while retaining the performance settings.
+
+During level loads, `[bf-memory]` reports changes in process headroom and footprint independently of frame progress. Compare those samples with upload events and memory warnings. The app keeps the current session in `Documents/log.txt` and the last three sessions in `log.prev.txt`, `log.prev2.txt` and `log.prev3.txt`.
+
+Run the synthetic legacy Metal checks on macOS with the same build toolchain.
+
+```sh
+make -C dm/gfx/tests GAME=010060A00B53C000 check_t_legacy_upload check_t_legacy_pipeline
+```

@@ -841,7 +841,70 @@ typedef struct { uint64_t lo, hi, epoch; } gpu_write_range;
 static gpu_write_range g_gpu_write[GPU_WRITE_MAX]; static int g_gpu_write_n;
 static uint64_t g_gpu_write_epoch, g_gpu_write_synced_epoch, g_indirect_sync_sub;
 static uint64_t g_gpu_write_over_epoch;
+// Limit the legacy fast path to the tested profile. Documents/env.txt can
+// restore the original renderer for a comparison without rebuilding.
+#include "nvn_legacy_writes.h"
+static int bf_trace_uploads, bf_defer_geometry, bf_write_ranges, bf_shader_barrier;
+static bfw_tracker bf_live;
+static struct {
+    unsigned writes, peak, checks, clear, current, prior, unknown, rescued;
+    unsigned scans, scan_current, scan_prior, scan_unknown;
+} bf_wr;
+static int bf_fast(void) {
+    if (DM_GAME_PROGRAM_ID != 0x010060A00B53C000ull) return 0;
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("DM_BROFORCE_FAST");
+        enabled = e && atoi(e) == 1;
+        const char *trace = getenv("DM_BROFORCE_TRACE_UPLOADS");
+        bf_trace_uploads = enabled && trace && atoi(trace) == 1;
+        const char *defer = getenv("DM_BROFORCE_DEFER_GEOMETRY");
+        bf_defer_geometry = enabled && defer && atoi(defer) == 1;
+        const char *ranges = getenv("DM_BROFORCE_WRITE_RANGES");
+        bf_write_ranges = enabled && ranges && atoi(ranges)==1;
+        const char *shader = getenv("DM_BROFORCE_SHADER_BARRIER");
+        bf_shader_barrier = bf_defer_geometry && bf_write_ranges && shader && atoi(shader)==1;
+        if (bf_trace_uploads)
+            MLOG("[bf-barrier] geometry across shader invalidation %s", bf_shader_barrier ? "enabled" : "disabled");
+        if (bf_trace_uploads)
+            MLOG("[bf-writes] fence-scoped byte ranges %s", bf_write_ranges ? "enabled" : "disabled");
+        if (bf_trace_uploads)
+            MLOG("[bf-defer] draw-time geometry binding %s", bf_defer_geometry ? "enabled" : "disabled");
+        if (bf_trace_uploads)
+            MLOG("[bf-upload] trace enabled, first rejection and next draw bindings every 300 frames");
+        MLOG("Broforce: legacy upload forwarding and pass reuse %s", enabled ? "enabled" : "disabled");
+    }
+    return enabled;
+}
+// Original page history, retained for comparisons and as a diagnostic
+// shadow. When byte tracking is enabled, a page hit alone cannot veto a
+// disjoint or completed write.
+static uint64_t bf_written[16384];
+static int bf_pages(uint64_t a, uint64_t n, int write) {
+    if (!n || n > UINT64_MAX-a || n > (64ull << 20)) {
+        if (write) memset(bf_written, 0xff, sizeof bf_written);
+        return 1;
+    }
+    for (uint64_t p = a >> 12; p <= (a+n-1) >> 12; ++p) {
+        uint64_t *word = &bf_written[(p >> 6) & 16383], mask = UINT64_C(1) << (p & 63);
+        if (write) *word |= mask;
+        else if (*word & mask) return 1;
+    }
+    return 0;
+}
+static void bf_write_note(uint64_t a, uint64_t n) {
+    if (!bf_fast()) return;
+    if (!bf_write_ranges || bf_trace_uploads) bf_pages(a,n,1);
+    if (!bf_write_ranges) return;
+    bfw_record(&bf_live,a,n);
+    if (bf_trace_uploads) {
+        unsigned count=bf_live.batch[bf_live.slot].count;
+        bf_wr.writes++;
+        if (count>bf_wr.peak) bf_wr.peak=count;
+    }
+}
 static void gpu_write_note(uint64_t a, uint64_t n) {
+    bf_write_note(a,n);
     if (!a || !n || a > UINT64_MAX - n) { g_gpu_write_over_epoch = ++g_gpu_write_epoch; return; }
     uint64_t hi = a + n, epoch = ++g_gpu_write_epoch;
     for (int i = 0; i < g_gpu_write_n; i++) if (a < g_gpu_write[i].hi && g_gpu_write[i].lo < hi) {
@@ -959,6 +1022,9 @@ void mtl_sub_begin(void) {
     if (alloc_i < 0 && g_alloc_n < ALLOC_MAX) { alloc_i = g_alloc_n++; g_alloc_grown++; }
     if (alloc_i < 0) { alloc_i = 0; for (int i = 1; i < g_alloc_n; i++) if (g_alloc_fence[i] < g_alloc_fence[alloc_i]) alloc_i = i; g_alloc_waits++; mtl_wait(g_alloc_fence[alloc_i], UINT64_MAX); }
     g_alloc_cur = alloc_i;
+    if (bf_fast() && bf_write_ranges)
+        bfw_begin(&bf_live,(unsigned)alloc_i,atomic_load_explicit(&g_sub_pending_fence,memory_order_relaxed),
+                  atomic_load_explicit(&g_done,memory_order_acquire));
     g_commit_blocks = [NSMutableArray array];
     g_sub_argument_checks = nil;
     // The overflow buffer created when the previous submission ran out of slots (see g_vis_n >= VIS_SLOTS): retire it. It used to be just cleared here and stayed in the residency set for good (from d2r-mobile 2eb575877)
@@ -1188,6 +1254,62 @@ static id<MTLBlitCommandEncoder> blit(void) {
     return e;
 }
 
+// As in seedds/nxnative 9164462, retain both buffers and emit the real
+// copies at the first dependency or pass boundary, in guest order.
+typedef struct {
+    uint64_t src, dst, size, so, doff;
+    id<MTLBuffer> from, to;
+} bf_upload;
+static bf_upload bf_queue[32];
+static unsigned bf_pending;
+static uint64_t bf_generation, bf_index, bf_reg;
+static int bf_joined, bf_carried;
+// First failed predicate, in the same order as the fast path. Store the
+// original shader refusal on the pass, even if a later draw changes programs.
+#define BF_REASONS(X) \
+    X(disabled) X(noEncoder) X(mode) X(dual) X(noTarget) X(targetCount) X(noColor) \
+    X(merged) X(fused) X(deferred) X(feedback) X(discard) X(noShader) X(stage) \
+    X(bindless) X(shaderWrite) X(shaderAtomic) X(uniformSlot) X(uniformRange) \
+    X(textureSlot) X(textureArray) X(textureBuffer) X(textureRange) X(resourceKind) \
+    X(tileMode) X(poolChanged) X(registryChanged) X(queueFull) X(empty) X(large) \
+    X(unalignedSrc) X(unalignedDst) X(srcOverflow) X(dstOverflow) X(overlap) X(uniformPending) \
+    X(srcAttachment) X(dstAttachment) X(unbound) X(pageWritten) X(srcPending) X(srcInFlight) X(writeUnknown) \
+    X(queuedRead) X(srcMap) X(dstMap) X(passChanged) \
+    X(drawShape) X(indexRange) X(streamSlot) X(streamRange) X(instanceStream) \
+    X(indexScan) X(vertexFormat) X(vertexRange) X(notGeometry)
+#define BF_TOKEN(k) BF_##k,
+typedef enum { BF_ok, BF_REASONS(BF_TOKEN) BF_reason_count } bf_reason;
+#undef BF_TOKEN
+#define BF_LABEL(k) #k,
+static const char *const bf_labels[BF_reason_count] = { "held", BF_REASONS(BF_LABEL) };
+#undef BF_LABEL
+#undef BF_REASONS
+static bf_reason bf_pass_block = BF_noEncoder;
+static struct {
+    unsigned copies, held, forwarded, misses, same_rt, invalidate, ended, draws, passes, coalesced;
+    unsigned active, candidate, source_busy, boundaries, barrier_bits;
+    unsigned late_held, late_matched, late_flushed, late_draws, late_vertex, late_index;
+    unsigned same_pass, skipped, nonindexed, blocked_copy, boundary;
+    unsigned bar_shader, bar_both, bar_texture, bar_other, bar_other_bits;
+    unsigned bar_kept, bar_draws, bar_flushed;
+} bf_counts;
+// Bit i belongs to queue slot i until the first indexed draw validates
+// the complete batch or the ordinary copy path drains it.
+static uint32_t bf_unresolved;
+static unsigned bf_fallbacks[BF_reason_count];
+static const p_draw_idx *bf_watch;
+static void bf_flush(void) {
+    unsigned count = bf_pending;
+    bf_counts.late_flushed += __builtin_popcount(bf_unresolved);
+    bf_unresolved = 0;
+    bf_pending = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        bf_upload *c = &bf_queue[i];
+        enc_b_copy_buffer(blit_buf(c->src, c->src+c->size, c->dst, c->dst+c->size),
+                          c->from, c->so, c->to, c->doff, c->size);
+        *c = (bf_upload){0};
+    }
+}
 void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n) {
     pend_add(dst, n);
     void *sb, *db; uint64_t so, dof;
@@ -1234,6 +1356,14 @@ static uint64_t ubd_shadow(uint64_t lo, uint64_t hi) {
 static void ubd_flush(void) {
     int n = g_nubd; g_nubd = 0;
     for (int i = 0; i < n; i++) { const ubd_ent *e = &g_ubd[i]; void *db; uint64_t dof;
+        // Draws have already read the per-draw shadows. At pass end an
+        // update covered entirely by a later one needs no second GPU copy.
+        if (bf_fast()) {
+            int covered = 0;
+            for (int j = i+1; j < n && j <= i+16; ++j)
+                if (g_ubd[j].lo <= e->lo && g_ubd[j].hi >= e->hi) { covered = 1; break; }
+            if (covered) { bf_counts.coalesced++; continue; }
+        }
         if (!mtl_addr(e->lo, e->hi - e->lo, &db, &dof)) continue;
         enc_b_copy_buffer(blit_buf(0, 0, e->lo, e->hi), e->buf, e->off, (__bridge id<MTLBuffer>)db, dof, e->hi - e->lo); }
 }
@@ -1278,6 +1408,9 @@ void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) {
 
 static void post(post_op o) {
     if (g_npost == g_postcap) { g_postcap = g_postcap ? g_postcap * 2 : 64; g_post = realloc(g_post, g_postcap * sizeof *g_post); }
+    // Completion writes these values before publishing g_done.
+    if (bf_fast() && bf_write_ranges)
+        bf_write_note(o.kind==1 ? (uintptr_t)o.val : o.addr,o.kind==1 ? sizeof(uint32_t) : 2*sizeof(uint64_t));
     g_post[g_npost++] = o;
 }
 void mtl_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v) { post((post_op){1, val, mode, v, 0, 0, NULL}); }
@@ -2001,6 +2134,11 @@ static void up_diag(void) { @autoreleasepool {
          (unsigned long long)g_up_blocks_new, (unsigned long long)g_up_swaps, (unsigned long long)(g_up_swap_bytes >> 20),
          (unsigned long long)g_up_target_splits, (unsigned long long)(g_up_target_peak >> 20), alive,
          (unsigned long long)(abytes >> 20), inres, (unsigned long long)(g_dev.currentAllocatedSize >> 20), nres, ndef);
+#if TARGET_OS_IPHONE
+    if (bf_trace_uploads)
+        MLOG("[bf-memory] event=upload frame=%llu availableMiB=%llu",
+             (unsigned long long)atomic_load(&g_cur_frame),(unsigned long long)(os_proc_available_memory()>>20));
+#endif
     defer_diag_snapshot(fol && !chg ? "upload settled" : "upload batch");
     tex_format_stat();
 } }
@@ -3043,6 +3181,9 @@ static void rp_end(void) { if (g_enc) { AP_B;
     int ranged=g_rt_range_active && !g_rt_range_pending;
 #endif
     sd_finish(); pixel_history_store(); enc_r_end_pass(g_enc); g_enc = nil; zero_image_sync_end(); za_atomic_sync_end(); za_diag_pass_end(); pixel_history_end(); zskip_commit_clears(); g_rt_merged = 0; g_rt_range_active = g_rt_range_pending = 0; pg_end_render(); ts_after(); ms_after(); if (g_lp.count) lp_finish(); fz_end();
+    bf_joined = 0;
+    if (bf_carried) { bf_counts.bar_flushed++; bf_carried = 0; }
+    if (bf_pending) bf_flush();
     if (g_nubd) ubd_flush();   // the inline updates deferred in this pass, in order (see mtl_sub_update)
 #ifdef NVN_RT_RANGE_TEST
     rr_finish(ranged);
@@ -3417,6 +3558,12 @@ static id<MTLRenderCommandEncoder> rp_begin_ex_(int clear_only) {
     g_enc = enc_r_begin_pass(pd);
     args_dirty_all();
     g_stat_pass++;
+    if (bf_fast()) {
+        bf_counts.passes++;
+        bf_pass_block = BF_ok;
+        bf_generation = atomic_load(&g_pool_gen);
+        bf_reg = atomic_load(&g_reg_gen);
+    }
     if (enc_label_on()) { id<MTLTexture> lt = pd.colorAttachments[0].texture ?: pd.depthAttachment.texture ?: pd.stencilAttachment.texture; g_el_w = (int)lt.width; g_el_h = (int)lt.height; g_el_draws = 0; g_el_key[0] = 0; }
     return g_enc;
 }
@@ -4341,7 +4488,12 @@ static void gpu_tex_mark_program_images(NvProg *pr) {
             gpu_tex_mark(h_ser(S.img[st][sh->rf.b[i].reg]));
     }
 }
+static bf_reason bf_program_block(NvProg *pr, int check_ranges);
 static void udc_note_draw(NvProg *pr) {
+    if (bf_fast()) {
+        bf_counts.draws++;
+        if (!bf_pass_block) bf_pass_block = bf_program_block(pr,0);
+    }
     // Conservatively count every encoded draw as a write to its bound
     // attachments.  A zero-count draw can only cause a false GPU-owned result,
     // never stale guest storage to be returned.  Writable images are marked
@@ -8077,7 +8229,11 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
         if (pending) { rp_begin_ex(1); rp_end(); }
     }
     fb_prepare(pr);   // same-pass feedback sampling: copy the snapshot first (see fb_prepare)
-    if (R.has_sc && !g_enc) {
+    // widmonstertony/nxnative d6c424e: the origin intersects any valid
+    // render target. Avoid resolving all the attachments a second time.
+    int covers_origin = R.has_sc && R.sc.x <= 0 && R.sc.y <= 0 &&
+        (int64_t)R.sc.x + R.sc.w > 0 && (int64_t)R.sc.y + R.sc.h > 0;
+    if (R.has_sc && !g_enc && !(bf_fast() && covers_origin)) {
         NSUInteger tw0 = 0, th0 = 0; rt_dims(&tw0, &th0);
         long x0 = R.sc.x < 0 ? 0 : R.sc.x, y0 = R.sc.y < 0 ? 0 : R.sc.y, x1 = (long)R.sc.x + R.sc.w, y1 = (long)R.sc.y + R.sc.h;
         if (x1 > (long)tw0) x1 = tw0; if (y1 > (long)th0) y1 = th0;
@@ -8340,6 +8496,8 @@ frz_plain:;
         use_rec("buf", di->ibuf, (uint64_t)di->count * (di->itype == 1 ? 2 : 4), 0, NULL);
         if (di->count) enc_r_draw_indexed(en, mp, di->count, di->itype == 1 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32, gpu, ((__bridge id<MTLBuffer>)mb).length - mo,
                 di->instances ? di->instances : 1, di->base_vertex, di->base_instance);
+        // Exclude draws culled, scissored away or rejected before Metal emission.
+        if (di == bf_watch && di->count) bf_watch = NULL;
     }
     if (g_rt_range_pending) { PD("j rt_level_range pass=%llu vc=%u", g_stat_pass, (unsigned)(dw ? dw->count : di->count)); g_rt_range_pending=0; }
 }
@@ -8488,6 +8646,7 @@ static void copy_t2b(const p_copy_b2t *c) {
     int is3d = c->tex->d.target == 2, nz = c->r.depth ? c->r.depth : 1;
     void *mb; uint64_t mo;
     if (!mtl_addr(c->src, img * nz, &mb, &mo)) { RED_ONCE(31, "贴图→缓冲拷贝的目标不在内存池里"); return; }
+    bf_write_note(c->src, img * nz);
     if (nvn_fmt_bc((uint32_t)c->tex->d.format) && !is_native_bc(t.pixelFormat)) {
         RED_ONCE(52, "a BC texture stored decompressed or as ASTC cannot be copied back as original BC blocks; clearing the destination");
         id<MTLBlitCommandEncoder> zero_blit = blit();
@@ -9201,7 +9360,10 @@ static void clear_ds_tri(const p_clear_ds *c) {
        R.rt.depth ? (unsigned long long)R.rt.depth->serial : 0ull, z, dw, c->stencil, sm, (unsigned long)sc.x, (unsigned long)sc.y, (unsigned long)sc.width, (unsigned long)sc.height);
 }
 
+#include "nvn_legacy_upload.inc"
+
 void mtl_exec(const uint8_t *p) {
+    if (bf_fast()) bf_report();
     static int inited; if (!inited) { inited = 1; state_reset(); }
     static int dump_all = -1; if (dump_all < 0) dump_all = getenv("DM_NVN_PASSDUMP_ALL") != NULL;
     int trace = dump_all && passdump();   // Normal mode does not check the frame range per operation; the full command position is only used for the designated diagnostic frames
@@ -9218,8 +9380,10 @@ void mtl_exec(const uint8_t *p) {
         if (g_allocprof) { static uint64_t last; static int prev = -1; uint64_t now = g_dev.currentAllocatedSize; if (prev >= 0 && prev < 64 && now > last) g_ap_bytes[prev] += now - last; last = now; prev = h.op; }
         if (g_hoist_n && hoist_take(p)) { if (g_fz.active && p == g_fz.rt2_op) { g_fz.phase = 2; g_rt_merged = 0; PD("F %llu 合并通道进入后一个通道的绘制", g_stat_pass); } p += h.size; continue; }   // A pure-clear render pass already executed early / the start of a later pass already merged in   // Entering the later pass: the same-target continuation of the earlier pass ends here; the later pass reading the earlier pass's attachment is proven to be same-pixel by fz_p2_draw, and is no longer split by the continuation rule
         const void *a = p + 8;
+        if (bf_pending || bf_joined) bf_boundary(h.op,a,h.size);
         switch (h.op) {
             case OP_END: g_exec_cur = NULL;
+                if (bf_probe_count && !g_ret_n) bf_expire_probes();
                 if (g_hoist_n && !g_ret_n && !g_nrest) {
                     if (g_fz.active) fz_unskip();
                     if (g_hoist_n) { MLOG("【红】纯清除通道前提：提交结束时还有 %d 条已前提的操作没走到，清空（不应发生）", g_hoist_n); g_hoist_n = 0; }
@@ -9265,7 +9429,9 @@ void mtl_exec(const uint8_t *p) {
                 break; }
             case OP_CLEAR_BUF: { const p_clear_buf *cb = a; mtl_sub_fill(cb->addr, cb->size, cb->value); break; }
             case OP_COPY_B2B: { uint64_t s_, d, n; memcpy(&s_, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8);
-                PD("Y copy_b2b cmd=%p src=%#llx dst=%#llx bytes=%llu", p, (unsigned long long)s_, (unsigned long long)d, (unsigned long long)n); mtl_sub_copy(s_, d, n); break; }
+                PD("Y copy_b2b cmd=%p src=%#llx dst=%#llx bytes=%llu", p, (unsigned long long)s_, (unsigned long long)d, (unsigned long long)n);
+                if (!bf_fast() || !bf_try_upload(s_,d,n)) mtl_sub_copy(s_, d, n);
+                break; }
             case OP_UPDATE_UB: { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8);
                 PD("Y update_ub cmd=%p src=%#llx dst=%#llx bytes=%llu f=%g,%g,%g,%g", p, (unsigned long long)((const uint8_t *)a + 16), (unsigned long long)d, (unsigned long long)n,
                    n >= 4 ? ((const float *)((const uint8_t *)a + 16))[0] : 0.f, n >= 8 ? ((const float *)((const uint8_t *)a + 16))[1] : 0.f, n >= 12 ? ((const float *)((const uint8_t *)a + 16))[2] : 0.f, n >= 16 ? ((const float *)((const uint8_t *)a + 16))[3] : 0.f); mtl_sub_update((const uint8_t *)a + 16, d, n); break; }
@@ -9273,6 +9439,9 @@ void mtl_exec(const uint8_t *p) {
                 const p_set_rt *r = a;
                 if (defer_begin_q(p)) break;
                 int pend = R.clear_d || R.clear_s; for (int i = 0; i < 8; i++) pend |= R.clear_c[i];
+                if (!pend && bf_can_join() && rt_same(&R.rt,r)) {
+                    bf_counts.same_rt++; bf_joined = 1; R.rt = *r; break;
+                }
                 if (g_enc && !pend && R.has_rt && tbdr_on() && rt_range_same(&R.rt,r)) {
                     g_rt_merged = g_rt_range_active = g_rt_range_pending = 1; R.rt = *r; break; }
                 if (g_enc && g_fz.active && g_fz.phase == 1 && fz_reuse_op(p) && !pend && g_enc_mode != 1 && R.has_rt && tbdr_on() && rt_same(&g_fz.rt1, r)) {
@@ -9311,9 +9480,17 @@ void mtl_exec(const uint8_t *p) {
                 break;
             }
             case OP_DRAW: { if (g_rc_skip) break; p_draw tmp; const p_draw *d = draw_rec(a, h.size, &tmp);
+                if (bf_probe_count) bf_next_draw(NULL);
                 g_exec_next = p + h.size; draw(d, NULL); g_exec_next = NULL; break; }   // Lookahead start point; compact direct draws omit the indirect fields
             case OP_DRAW_IDX: { if (g_rc_skip) break; p_draw_idx tmp; const p_draw_idx *d = draw_idx_rec(a, h.size, &tmp);
-                g_exec_next = p + h.size; draw(NULL, d); g_exec_next = NULL; break; }
+                g_exec_next = p + h.size;
+                if (bf_fast()) {
+                    if (bf_probe_count) bf_next_draw(d);
+                    bf_index = d->ind ? 0 : d->ibuf;
+                    if (bf_pending || bf_joined) bf_draw_indexed(d);
+                    else draw(NULL, d);
+                } else draw(NULL, d);
+                g_exec_next = NULL; break; }
             // Do not mark dirty if the state did not change (the game often re-sends the same program / state block / vertex format before each draw; the dirty flag only decides whether to re-fetch the pipeline / depth-stencil object, and equal values mean the same object)
             case OP_SCISSOR: case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_VBUF: case OP_BIND_VBUF1:
             case OP_BIND_UBO: case OP_BIND_UBO_SMALL: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_TEX1: case OP_BIND_SAMP: case OP_BIND_IMG: case OP_STENCIL:
@@ -9332,6 +9509,23 @@ void mtl_exec(const uint8_t *p) {
                 int32_t bits; memcpy(&bits, a, 4);
                 if (bits) {
                     g_game_barrier = 1;
+                    if (bf_fast() && g_enc) {
+                        bf_counts.boundaries++;
+                        bf_counts.barrier_bits |= (unsigned)bits;
+                    }
+                    if (bf_keep_shader_barrier((uint32_t)bits)) {
+                        // No order flags. Rebuild shader arguments and validate
+                        // the next consumer against every pending destination.
+                        if (!bf_carried) bf_counts.bar_kept++;
+                        bf_carried = bf_joined = 1;
+                        args_dirty_all();
+                        break;
+                    }
+                    if (bits == NVN_BARRIER_INVALIDATE_TEXTURE_BIT && bf_can_join()) {
+                        // No memory-order bits. Recheck texture aliases before
+                        // the next draw, and never cross a shader write.
+                        bf_joined = 1; bf_counts.invalidate++; args_dirty_all(); break;
+                    }
                     rp_end();
                     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
                     args_dirty_all();

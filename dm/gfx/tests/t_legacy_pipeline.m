@@ -8,7 +8,6 @@
 
 uint64_t g_t0_ns;
 int dm_guest_as_contains(uintptr_t p) { (void)p; return 0; }
-int front_screen_max_fps(void) { return 60; }
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;

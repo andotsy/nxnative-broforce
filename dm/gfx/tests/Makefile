@@ -518,6 +518,22 @@ check_t_legacy_initial_content: t_legacy_initial_content
 	MTL_DEBUG_LAYER=1 ./t_legacy_initial_content
 run: check_t_legacy_initial_content
 
+t_legacy_upload: t_legacy_upload.m t_legacy_pipeline.m ../nvn/nvn_mtl_legacy.inc ../nvn/nvn_legacy_upload.inc ../nvn/nvn_legacy_writes.h $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_legacy_upload.m $(MTL_T_SRC) $(FW)
+
+t_legacy_writes: t_legacy_writes.c ../nvn/nvn_legacy_writes.h
+	clang -std=c11 -O2 -Wall -Wextra -o $@ $<
+
+.PHONY: check_t_legacy_upload
+check_t_legacy_upload: t_legacy_upload t_legacy_writes
+	./t_legacy_writes
+	DM_BROFORCE_FAST=0 DM_BROFORCE_DEFER_GEOMETRY=0 DM_BROFORCE_WRITE_RANGES=0 DM_BROFORCE_TRACE_UPLOADS=0 DM_TEST_NO_BC=1 MTL_DEBUG_LAYER=1 ./t_legacy_upload
+	DM_BROFORCE_FAST=1 DM_BROFORCE_DEFER_GEOMETRY=0 DM_BROFORCE_WRITE_RANGES=0 DM_BROFORCE_TRACE_UPLOADS=1 DM_TEST_NO_BC=1 MTL_DEBUG_LAYER=1 ./t_legacy_upload
+	DM_BROFORCE_FAST=1 DM_BROFORCE_DEFER_GEOMETRY=1 DM_BROFORCE_WRITE_RANGES=0 DM_BROFORCE_TRACE_UPLOADS=1 DM_TEST_NO_BC=1 MTL_DEBUG_LAYER=1 ./t_legacy_upload
+	DM_BROFORCE_FAST=1 DM_BROFORCE_DEFER_GEOMETRY=1 DM_BROFORCE_WRITE_RANGES=1 DM_BROFORCE_TRACE_UPLOADS=0 DM_TEST_NO_BC=1 MTL_DEBUG_LAYER=1 ./t_legacy_upload
+	DM_BROFORCE_FAST=1 DM_BROFORCE_DEFER_GEOMETRY=1 DM_BROFORCE_WRITE_RANGES=1 DM_BROFORCE_SHADER_BARRIER=0 DM_BROFORCE_TRACE_UPLOADS=1 DM_TEST_NO_BC=1 MTL_DEBUG_LAYER=1 ./t_legacy_upload
+	DM_BROFORCE_FAST=1 DM_BROFORCE_DEFER_GEOMETRY=1 DM_BROFORCE_WRITE_RANGES=1 DM_BROFORCE_SHADER_BARRIER=1 DM_BROFORCE_TRACE_UPLOADS=1 DM_TEST_NO_BC=1 MTL_DEBUG_LAYER=1 ./t_legacy_upload
+
 t_legacy_pipeline: t_legacy_pipeline.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_legacy_pipeline.m $(MTL_T_SRC) $(FW)
 

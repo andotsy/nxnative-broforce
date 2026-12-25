@@ -17,6 +17,43 @@
 #define DM_PLAYER_BUILD 0
 #endif
 
+#if DM_GAME_PROGRAM_ID == 0x010060A00B53C000ull
+#include <mach/mach.h>
+#include <os/proc.h>
+#include <time.h>
+
+// The frame counter can stall while Unity loads a level. Sample headroom
+// independently and emit only changes, with tighter spacing near the limit.
+static dispatch_source_t bf_memory_timer;
+static void bf_memory_line(const char *event, uint64_t room) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count=TASK_VM_INFO_COUNT;
+    int ok=task_info(mach_task_self(),TASK_VM_INFO,(task_info_t)&info,&count)==KERN_SUCCESS
+            && count>=TASK_VM_INFO_REV1_COUNT;
+    fprintf(stderr,"[dm] [bf-memory] event=%s time=%lld availableMiB=%llu footprintMiB=%lld\n",
+            event,(long long)time(NULL),(unsigned long long)room,
+            ok ? (long long)(info.phys_footprint>>20) : -1LL);
+}
+static void bf_start_memory_trace(void) {
+    const char *trace=getenv("DM_BROFORCE_TRACE_UPLOADS");
+    if (!trace || atoi(trace)!=1 || bf_memory_timer) return;
+    bf_memory_timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,
+                                           dispatch_get_global_queue(QOS_CLASS_UTILITY,0));
+    if (!bf_memory_timer) return;
+    dispatch_source_set_timer(bf_memory_timer,DISPATCH_TIME_NOW,200*NSEC_PER_MSEC,25*NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(bf_memory_timer,^{
+        static uint64_t last=UINT64_MAX;
+        uint64_t room=os_proc_available_memory()>>20;
+        uint64_t delta=last>room ? last-room : room-last;
+        if (delta >= (room<=32 ? 1 : room<=96 ? 4 : 16)) {
+            last=room;
+            bf_memory_line("sample",room);
+        }
+    });
+    dispatch_resume(bf_memory_timer);
+}
+#endif
+
 extern char **environ;
 
 int dm_main(int argc, char **argv);   // dm/host/main.c compiled in with -Dmain=dm_main
@@ -149,6 +186,18 @@ static int boot_env(void) {
     }
     // Log: the host only writes to stderr; redirect it to Documents/log.txt (the previous one is kept as log.prev.txt), retrieve it from the Files app when something goes wrong
     NSString *log = [doc stringByAppendingPathComponent:@"log.txt"], *prev = [doc stringByAppendingPathComponent:@"log.prev.txt"];
+#if DM_GAME_PROGRAM_ID == 0x010060A00B53C000ull
+    // Keep two extra app-local logs across a series of level-load exits.
+    if ([fm fileExistsAtPath:prev]) {
+        NSString *older=[doc stringByAppendingPathComponent:@"log.prev2.txt"];
+        NSString *oldest=[doc stringByAppendingPathComponent:@"log.prev3.txt"];
+        if ([fm fileExistsAtPath:older]) {
+            [fm removeItemAtPath:oldest error:nil];
+            [fm moveItemAtPath:older toPath:oldest error:nil];
+        }
+        [fm moveItemAtPath:prev toPath:older error:nil];
+    }
+#endif
     [fm removeItemAtPath:prev error:nil]; [fm moveItemAtPath:log toPath:prev error:nil];
     if (freopen(log.fileSystemRepresentation, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
     // Environment switch files (for on-device diagnostics: a sideloaded app cannot be given environment variables from outside): one KEY=VALUE per line, # starts a comment; Documents/env.txt takes precedence over dm/env.txt in the bundle (put there by build_ipa.sh's DM_ENV_FILE)
@@ -180,6 +229,9 @@ static int boot_env(void) {
     }
     setenv("DM_ENV_FILE_KEYS", [from_file componentsJoinedByString:@" "].UTF8String, 1);   // the launcher keeps what an env file set (LauncherSettings.swift)
     setenv("DM_ENV_LAUNCH_KEYS", [from_launch componentsJoinedByString:@" "].UTF8String, 1);   // and what the launch environment set (docs/frontends.md, Saved choices)
+#if DM_GAME_PROGRAM_ID == 0x010060A00B53C000ull
+    bf_start_memory_trace();
+#endif
     front_hud_env();   // an env file's DM_METAL_HUD; nothing in this process makes a Metal device before startGame (front_ios.m), which applies the launcher's
     dm_thread_dump_start();   // DM_THREAD_DUMP: the guest threads' waits and last SVC, for a thread that spins
     // Game language (nn::oe::GetDesiredLanguage, hle_oe.c): the one the IPA was packed with (the NSP script's LANGUAGE / --language → DMLanguage in Info.plist), unless an env file sets DM_LANG
@@ -258,6 +310,12 @@ int front_ios_boot_ok(void) { return g_boot_ok; }
 @interface App : UIResponder <UIApplicationDelegate>
 @end
 @implementation App
+#if DM_GAME_PROGRAM_ID == 0x010060A00B53C000ull
+- (void)applicationDidReceiveMemoryWarning:(UIApplication *)app {
+    (void)app;
+    if (bf_memory_timer) bf_memory_line("warning",os_proc_available_memory()>>20);
+}
+#endif
 - (UISceneConfiguration *)application:(UIApplication *)a configurationForConnectingSceneSession:(UISceneSession *)s options:(UISceneConnectionOptions *)o {
     // UIWindowSceneSessionRoleExternalDisplayNonInteractive exists from iOS 16 only. On an older
     // system the weak import is NULL and taking it dereferences address 0, which crashes here at

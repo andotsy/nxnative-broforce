@@ -58,6 +58,15 @@ static UILabel *front_ios_fps_label(void);
     UIScreen *screen = self.window.windowScene.screen;
     CGFloat scale = screen ? screen.nativeScale : MAX(self.traitCollection.displayScale, 1);
     if (self.maxPixelWidth > 0) scale = MIN(scale, self.maxPixelWidth / MAX(self.bounds.size.width, 1));
+#if DM_GAME_PROGRAM_ID == 0x010060A00B53C000ull
+    // The handheld game presents a 1280x720 crop. Keep UIKit and external
+    // displays at their own scale. Only cap the game's on-device drawable.
+    const char *fast = getenv("DM_BROFORCE_FAST"), *width = getenv("DM_BROFORCE_WIDTH");
+    if (!self.maxPixelWidth && fast && atoi(fast) == 1 && self.bounds.size.width > 0) {
+        int cap = width ? atoi(width) : 1280;
+        if (cap >= 640 && cap <= 4096) scale = MIN(scale, cap / self.bounds.size.width);
+    }
+#endif
     l.contentsScale = scale;
     l.drawableSize = CGSizeMake(self.bounds.size.width * l.contentsScale, self.bounds.size.height * l.contentsScale);
 }

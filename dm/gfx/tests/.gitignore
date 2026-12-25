@@ -161,3 +161,7 @@ t_dirty_retire_race.dSYM/
 
 t_atomic_image
 t_atomic_image.dSYM/
+/t_legacy_upload
+/t_legacy_upload.dSYM/
+/t_legacy_writes
+/t_legacy_writes.dSYM/
