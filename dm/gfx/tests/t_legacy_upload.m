@@ -414,6 +414,84 @@ int main(void) { @autoreleasepool {
             }
         }
         if (bf_trace_uploads) { mtl_set_frame(1800); bf_report(); }
+        // Six 16-bit indices occupy 12 bytes. The update begins at +16,
+        // outside the actual read but inside the conservative 24-byte span.
+        if (bf_shader_barrier) {
+            const uint64_t source = base+24576, stream = base+54016, index = base+54528;
+            uint16_t triangles[6]={0,1,2,0,1,2};
+            memcpy((void *)source,triangles,sizeof triangles);
+            struct { uint64_t dst, size; uint8_t data[144]; } u = {source+16,144,{0}};
+            memset(u.data,0x5a,sizeof u.data);
+            used=0; before=g_stat_pass; forwarded=bf_counts.forwarded;
+            mtl_sub_begin();
+            record(OP_DRAW_IDX,&draw,sizeof draw);
+            copy(cpu+64,stream,sizeof second);
+            copy(source,index,sizeof triangles);
+            record(OP_BARRIER,&shader,sizeof shader);
+            record(OP_BIND_VBUF1,&(p_bind_vbuf1){.addr=stream,.size=sizeof second},sizeof(p_bind_vbuf1));
+            record(OP_UPDATE_UB,&u,sizeof u);
+            draw.ibuf=index; draw.count=6;
+            record(OP_DRAW_IDX,&draw,sizeof draw);
+            record(OP_END,NULL,0); mtl_exec(commands);
+            assert(mtl_wait(mtl_sub_commit(),5000000000ull) && !mtl_last_commit_error());
+            assert(g_stat_pass-before==(bf_index_bytes ? 1 : 2));
+            assert(bf_counts.forwarded==forwarded+1);
+            assert(!memcmp((void *)index,triangles,sizeof triangles));
+            assert(!memcmp((void *)(source+16),u.data,sizeof u.data));
+            [tex getBytes:pixels bytesPerRow:16 fromRegion:MTLRegionMake2D(0,0,4,2) mipmapLevel:0];
+            for (int j=0; j<8; j++) assert(pixels[j*4]==255 && pixels[j*4+3]==255);
+            printf("Six indices, update at +16: %llu passes, pixel=%u\n",
+                (unsigned long long)(g_stat_pass-before),pixels[0]);
+            // Check byte boundaries and the unchanged 32-bit/indirect fallback.
+            assert(!g_nubd);
+            p_draw_idx probe=draw;
+            probe.ibuf=source;
+            g_nubd=1;
+            for (int off=0; off<=24; off++) {
+                g_ubd[0].lo=source+off; g_ubd[0].hi=source+off+4;
+                probe.itype=1;
+                assert(ubd_conflict(pr,NULL,&probe)==(off<(bf_index_bytes?12:24)));
+                probe.itype=2;
+                assert(ubd_conflict(pr,NULL,&probe)==(off<24));
+                probe.itype=1; probe.ind=base+40960;
+                assert(ubd_conflict(pr,NULL,&probe)==(off<24));
+                probe.ind=0;
+            }
+            g_nubd=0; g_ubd[0]=(ubd_ent){0};
+            // Pure invalidation can share a blit only for disjoint writes.
+            // Check read-after-write visibility at the next encoder as well.
+            for (int test=0; test<7; test++) {
+                uint32_t bits = test==3 ? shader|1 : test==4 ? 0x40 : test==5 ? texture : shader;
+                unsigned expect=bf_batch_updates && (test==0 || test==5 || test==6);
+                uint64_t input=base+4096, output=base+6144, result=base+12288;
+                uint8_t original[32]; memset(original,0x35,sizeof original);
+                memcpy((void *)input,original,sizeof original);
+                memset((void *)output,0,sizeof original);
+                u.dst=test==1?input+16:test==2?output+16:output+32;
+                uint64_t waits=g_pass_order_waits;
+                used=0; mtl_sub_begin();
+                copy(input,output,sizeof original);
+                record(OP_BARRIER,&bits,sizeof bits);
+                if (test==6) record(OP_BARRIER,&texture,sizeof texture);
+                record(OP_UPDATE_UB,&u,sizeof u);
+                if (test==6) copy(u.dst,result,144);
+                record(OP_END,NULL,0); mtl_exec(commands);
+                assert(mtl_wait(mtl_sub_commit(),5000000000ull) && !mtl_last_commit_error());
+                if (test==6) assert(!memcmp((void *)result,u.data,sizeof u.data));
+                assert(!memcmp((void *)output,original,test==2?16:sizeof original));
+                assert(!memcmp((void *)u.dst,u.data,sizeof u.data));
+                assert(!bf_blit_hold && !g_blit);
+                printf("Blit case %d: %llu encoder waits, merged=%u\n",test,
+                    (unsigned long long)(g_pass_order_waits-waits),expect);
+                // The follow-up copy lands after the postponed boundary.
+                assert(g_pass_order_waits-waits==((expect && test!=6) ? 1 : 2));
+            }
+            if (bf_trace_uploads) {
+                assert(bf_inline_stats.joined==(bf_batch_updates?3:0));
+                assert(bf_inline_stats.hazards==(bf_batch_updates?2:0));
+                mtl_set_frame(2100); bf_report();
+            }
+        }
     }
     return 0;
 } }

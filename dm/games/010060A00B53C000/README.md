@@ -40,6 +40,14 @@ The handheld preset enables `DM_BROFORCE_SHADER_BARRIER=1` with deferred geometr
 
 With tracing on, `[bf-barrier]` reports the observed masks while uploads are waiting. `shader`, `combined`, `texture` and `other` count commands. `kept` counts groups that crossed a shader invalidation, `samePassDraws` counts those used by a draw in that pass, and `flushed` counts the remaining outcomes. Set the switch to zero to compare with the original barrier handling.
 
+### Index reads and inline updates
+
+In two A10 frames, four forwarded draws per frame read 16-bit indices followed by a nearby uniform update. Counting each index as four bytes made those ranges overlap. For instance, six indices used 12 bytes, with the next update at offset 16. `DM_BROFORCE_INDEX_BYTES=1` checks the actual byte count for direct 16-bit triangle draws. The other draw types retain their previous checks.
+
+With `DM_BROFORCE_BATCH_UPDATES=1`, a buffer copy and a later inline update can use one blit encoder across shader or texture cache invalidations. The renderer checks the source and destination ranges, keeps the original command order and ends the encoder before the next draw. Ordering barriers, overlapping ranges, texture transfers and incomplete tracking retain separate encoders.
+
+The `[bf-inline]` line counts 16-bit range checks, false overlaps avoided (`falseHits`), actual overlaps (`realHits`), and draws that still required pending updates to land (`conflicts`). `joinedBlits` counts encoders reused for at least one inline update. `hazards` counts overlaps that required a split. Compare each switch independently with the other set to zero.
+
 ### Device measurements
 
 The on-device Metal drawable is capped at 1280 pixels wide to match the handheld picture. UIKit controls keep their native resolution. For a comparison at full display resolution, add `DM_BROFORCE_WIDTH=0` to the app's `Documents/env.txt`. For the original renderer and display resolution together, set `DM_BROFORCE_FAST=0`. Fully quit and relaunch after a change. Remove the override to restore the bundled preset.

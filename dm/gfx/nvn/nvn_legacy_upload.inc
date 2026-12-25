@@ -181,6 +181,12 @@ static void bf_trace_report(uint64_t frame) {
     for (unsigned k=1; k<BF_reason_count; ++k)
         if (bf_fallbacks[k]) MLOG("[bf-fallback] frame=%llu reason=%s count=%u",
                 (unsigned long long)frame,bf_labels[k],bf_fallbacks[k]);
+    MLOG("[bf-inline] frame=%llu checked16=%u falseHits=%u realHits=%u conflicts=%u "
+         "postponed=%u joinedBlits=%u updates=%u hazards=%u",
+         (unsigned long long)frame,bf_inline_stats.checked,bf_inline_stats.avoided,
+         bf_inline_stats.overlap,bf_inline_stats.conflicts,bf_inline_stats.postponed,
+         bf_inline_stats.joined,bf_inline_stats.updates,bf_inline_stats.hazards);
+    memset(&bf_inline_stats,0,sizeof bf_inline_stats);
     MLOG("[bf-barrier] frame=%llu enabled=%d shader=%u combined=%u texture=%u "
          "other=%u otherBits=%#x kept=%u samePassDraws=%u flushed=%u",
          (unsigned long long)frame,bf_shader_barrier,bf_counts.bar_shader,bf_counts.bar_both,
@@ -435,6 +441,53 @@ static void bf_draw_indexed(const p_draw_idx *d) {
     if (g_enc && pass != g_stat_pass) rp_end();
 }
 
+// Some passes start with vertex and index uploads, invalidate caches,
+// then upload a uniform before drawing. Only extend the open buffer blit
+// across pure invalidations and state binds. The draw still waits on the
+// original encoder fence, and all copies keep their original order.
+static int bf_defer_blit_end(uint32_t bits) {
+    const uint32_t allowed = NVN_BARRIER_INVALIDATE_TEXTURE_BIT | NVN_BARRIER_INVALIDATE_SHADER_BIT;
+    if (!bf_batch_updates || !g_blit || g_enc || !bits || (bits & ~allowed) ||
+        bf_blit_incomplete || !g_bw_n || g_bw_n >= BW_MAX) return 0;
+    if (!bf_blit_hold) {
+        bf_blit_hold = 1;
+        if (bf_trace_uploads) bf_inline_stats.postponed++;
+    }
+    return 1;
+}
+static void bf_before_command(unsigned op, const void *a, uint32_t size) {
+    if (!g_blit) { bf_blit_hold = 0; return; }
+    switch (op) {
+    case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_TEX: case OP_BIND_TEX1:
+    case OP_BIND_SAMP: case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_VBUF:
+    case OP_BIND_VBUF1: case OP_BIND_UBO: case OP_BIND_UBO_SMALL: case OP_STENCIL:
+    case OP_POLY_OFFSET: case OP_BARRIER: // OP_BARRIER tests its full mask again.
+        return;
+    case OP_UPDATE_UB: {
+        if (size < 24 || bf_blit_incomplete || g_bw_n >= BW_MAX) break;
+        uint64_t words[2]; memcpy(words,a,sizeof words);
+        uint64_t lo=words[0], n=words[1];
+        if (!lo || !n || n>size-24 || n>UINT64_MAX-lo) break;
+        uint64_t hi=lo+n;
+        int hit=bw_hit(lo,hi);
+        for (int j=0; j<g_bw_n && !hit; j++)
+            hit = lo < bf_read_hi[j] && bf_read_lo[j] < hi;
+        if (hit) {
+            if (bf_trace_uploads) bf_inline_stats.hazards++;
+            break;
+        }
+        if (bf_trace_uploads) {
+            if (bf_blit_hold==1) bf_inline_stats.joined++;
+            bf_inline_stats.updates++;
+        }
+        bf_blit_hold=2;
+        return;
+    }
+    }
+    enc_b_end(g_blit);
+    g_blit=nil;
+    bf_blit_hold=0;
+}
 static void bf_boundary(unsigned op, const void *a, uint32_t size) {
     switch (op) {
     case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_TEX: case OP_BIND_TEX1:

@@ -846,6 +846,11 @@ static uint64_t g_gpu_write_over_epoch;
 #include "nvn_legacy_writes.h"
 static int bf_trace_uploads, bf_defer_geometry, bf_write_ranges, bf_shader_barrier;
 static bfw_tracker bf_live;
+static int bf_index_bytes, bf_batch_updates;
+static struct {
+    unsigned checked, avoided, overlap, conflicts;
+    unsigned postponed, joined, updates, hazards;
+} bf_inline_stats;
 static struct {
     unsigned writes, peak, checks, clear, current, prior, unknown, rescued;
     unsigned scans, scan_current, scan_prior, scan_unknown;
@@ -862,6 +867,12 @@ static int bf_fast(void) {
         bf_defer_geometry = enabled && defer && atoi(defer) == 1;
         const char *ranges = getenv("DM_BROFORCE_WRITE_RANGES");
         bf_write_ranges = enabled && ranges && atoi(ranges)==1;
+        const char *index_bytes = getenv("DM_BROFORCE_INDEX_BYTES");
+        const char *batch_updates = getenv("DM_BROFORCE_BATCH_UPDATES");
+        bf_index_bytes = enabled && index_bytes && atoi(index_bytes)==1;
+        bf_batch_updates = enabled && batch_updates && atoi(batch_updates)==1;
+        if (bf_trace_uploads)
+            MLOG("[bf-inline] exact indices=%d batch updates=%d",bf_index_bytes,bf_batch_updates);
         const char *shader = getenv("DM_BROFORCE_SHADER_BARRIER");
         bf_shader_barrier = bf_defer_geometry && bf_write_ranges && shader && atoi(shader)==1;
         if (bf_trace_uploads)
@@ -1230,11 +1241,16 @@ static void blit_note(void);   // Per-pass dump: a copy / buffer update ended th
 // existing diagnostics; it does not emit Metal 4 barrier messages.
 enum { BW_MAX = 64 };
 static uint64_t g_bw_lo[BW_MAX], g_bw_hi[BW_MAX]; static int g_bw_n, g_blit_ops; static uint64_t g_blit_barriers;
+// Remember the read side too. An inline update cannot cross an
+// invalidation if it would overwrite a source of an earlier blit.
+static uint64_t bf_read_lo[BW_MAX], bf_read_hi[BW_MAX];
+static int bf_blit_hold, bf_blit_incomplete;
 static uint64_t g_blit_splits;
 uint64_t mtl_blit_splits(void) { return g_blit_splits; }
 static int enc_open(void);
-static id<MTLBlitCommandEncoder> blit_raw(void) { blit_note(); if (enc_open()) g_blit_splits++; rp_end(); if (!g_blit) { ser_gate(); g_blit = enc_b_begin(g_cb);  g_bw_n = 0; g_blit_ops = 0; } return g_blit; }
+static id<MTLBlitCommandEncoder> blit_raw(void) { blit_note(); if (enc_open()) g_blit_splits++; rp_end(); if (!g_blit) { ser_gate(); g_blit = enc_b_begin(g_cb); g_bw_n = 0; g_blit_ops = 0; bf_blit_hold = bf_blit_incomplete = 0; } return g_blit; }
 static void blit_barrier(void) {
+    bf_blit_incomplete = 1;
     g_bw_n = 0; g_blit_ops = 0; g_blit_barriers++;
 }
 uint64_t mtl_blit_barriers(void) { return g_blit_barriers; }
@@ -1243,6 +1259,10 @@ static int bw_hit(uint64_t lo, uint64_t hi) { for (int i = 0; i < g_bw_n; i++) i
 static id<MTLBlitCommandEncoder> blit_buf(uint64_t rlo, uint64_t rhi, uint64_t wlo, uint64_t whi) {
     id<MTLBlitCommandEncoder> e = blit_raw();
     if (g_blit_ops && (g_bw_n == BW_MAX || (rhi > rlo && bw_hit(rlo, rhi)) || bw_hit(wlo, whi))) blit_barrier();
+    if (bf_batch_updates) {
+        if (whi <= wlo || rhi < rlo || (rhi == rlo && rlo)) bf_blit_incomplete = 1;
+        bf_read_lo[g_bw_n] = rlo; bf_read_hi[g_bw_n] = rhi;
+    }
     g_bw_lo[g_bw_n] = wlo; g_bw_hi[g_bw_n++] = whi; g_blit_ops++;
     return e;
 }
@@ -1250,6 +1270,7 @@ static id<MTLBlitCommandEncoder> blit_buf(uint64_t rlo, uint64_t rhi, uint64_t w
 static id<MTLBlitCommandEncoder> blit(void) {
     id<MTLBlitCommandEncoder> e = blit_raw();
     if (g_blit_ops) blit_barrier();
+    bf_blit_incomplete = 1;
     g_bw_lo[0] = 0; g_bw_hi[0] = ~0ull; g_bw_n = 1; g_blit_ops = 1;   // record as "everything written": the next operation always gets a barrier
     return e;
 }
@@ -7735,7 +7756,22 @@ static void fb_prepare(NvProg *pr) {
 // handle in such a part, or their data read as vertices, indices, indirect arguments or a storage buffer. Then the pass ends first and the updates land before the draw, as before
 static int ubd_conflict(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     for (int s_ = 0; s_ < 16; s_++) if (S.vbuf[s_].address && ubd_hits(S.vbuf[s_].address, S.vbuf[s_].address + S.vbuf[s_].size)) return 1;
-    if (di && di->ibuf && ubd_hits(di->ibuf, di->ibuf + (uint64_t)di->count * 4)) return 1;
+    if (di && di->ibuf) {
+        // Forwarded UInt16 indices often end just before a uniform.
+        // Keep the conservative check for every other draw shape.
+        int narrow = bf_index_bytes && di->itype == 1 && di->count > 0 &&
+                     !di->ind && !di->mdi_cnt && di->prim == NVN_DRAW_PRIMITIVE_TRIANGLES;
+        uint64_t bytes = (uint64_t)di->count * (narrow ? 2 : 4);
+        if (bytes > UINT64_MAX - di->ibuf) return 1;
+        int overlap = ubd_hits(di->ibuf, di->ibuf + bytes);
+        if (narrow && bf_trace_uploads) {
+            bf_inline_stats.checked++;
+            if (overlap) bf_inline_stats.overlap++;
+            else if (bytes*2 <= UINT64_MAX-di->ibuf && ubd_hits(di->ibuf+bytes,di->ibuf+bytes*2))
+                bf_inline_stats.avoided++;
+        }
+        if (overlap) return 1;
+    }
     uint64_t ind = dw ? dw->ind : di ? di->ind : 0;
     if (ind && ubd_hits(ind, ind + (dw ? sizeof(MTLDrawPrimitivesIndirectArguments) : sizeof(MTLDrawIndexedPrimitivesIndirectArguments)))) return 1;
     for (int st = 0; pr && st < 2; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (!sh) continue;   // the stages encode_args binds (vertex, fragment)
@@ -8126,7 +8162,10 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
         R.sc.x, R.sc.y, R.sc.w, R.sc.h);
     for (int stage = 0; stage < 5; stage++) prepare_argument_textures(pr->sh[stage], stage);
     if (S.rast_discard) { tf_draw(pr, dw, di); return; }
-    if (g_nubd && g_enc && ubd_conflict(pr, dw, di)) { g_ubd_conflicts++; rp_end(); }   // land the deferred inline updates before this draw (see ubd_conflict)
+    if (g_nubd && g_enc && ubd_conflict(pr, dw, di)) {
+        if (bf_trace_uploads) bf_inline_stats.conflicts++;
+        g_ubd_conflicts++; rp_end();
+    }   // land the deferred inline updates before this draw (see ubd_conflict)
     if (g_ruler_truth == 0) {   // Ruler negative control (DM_NVN_RULER_NEG=<fragment key>): in the mode under test drop this shader's draws, and the ruler must report non-equivalence
         static const char *neg; static int ng = -1; if (ng < 0) { neg = getenv("DM_NVN_RULER_NEG"); ng = neg && *neg; }
         if (ng && pr) for (int st = 0; st < 5; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (sh && sh->stage == 1 && !strncmp(sh->key, neg, strlen(neg))) { static int once; if (!once++) MLOG("DM_NVN_RULER_NEG：被测模式丢弃着色器 %s 的绘制", sh->key); return; } }
@@ -9380,6 +9419,7 @@ void mtl_exec(const uint8_t *p) {
         if (g_allocprof) { static uint64_t last; static int prev = -1; uint64_t now = g_dev.currentAllocatedSize; if (prev >= 0 && prev < 64 && now > last) g_ap_bytes[prev] += now - last; last = now; prev = h.op; }
         if (g_hoist_n && hoist_take(p)) { if (g_fz.active && p == g_fz.rt2_op) { g_fz.phase = 2; g_rt_merged = 0; PD("F %llu 合并通道进入后一个通道的绘制", g_stat_pass); } p += h.size; continue; }   // A pure-clear render pass already executed early / the start of a later pass already merged in   // Entering the later pass: the same-target continuation of the earlier pass ends here; the later pass reading the earlier pass's attachment is proven to be same-pixel by fz_p2_draw, and is no longer split by the continuation rule
         const void *a = p + 8;
+        if (bf_blit_hold) bf_before_command(h.op,a,h.size);
         if (bf_pending || bf_joined) bf_boundary(h.op,a,h.size);
         switch (h.op) {
             case OP_END: g_exec_cur = NULL;
@@ -9512,6 +9552,10 @@ void mtl_exec(const uint8_t *p) {
                     if (bf_fast() && g_enc) {
                         bf_counts.boundaries++;
                         bf_counts.barrier_bits |= (unsigned)bits;
+                    }
+                    if (bf_defer_blit_end((uint32_t)bits)) {
+                        args_dirty_all();
+                        break;
                     }
                     if (bf_keep_shader_barrier((uint32_t)bits)) {
                         // No order flags. Rebuild shader arguments and validate
