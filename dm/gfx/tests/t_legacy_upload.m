@@ -493,5 +493,88 @@ int main(void) { @autoreleasepool {
             }
         }
     }
+    // Replay a fullscreen scene and a narrow clip at the far right. Real Metal
+    // draws and reads exercise both the physical image and guest coordinates.
+    if (getenv("DM_BROFORCE_HALF_SCENE")) {
+        int half = bf_fast() && !strcmp(getenv("DM_BROFORCE_HALF_SCENE"),"1");
+        assert(bf_half_scene == half);
+        tex_t color = {.magic=MAGIC('T','E','X',0),.serial=931};
+        color.d=(nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D,.format=NVN_FORMAT_RGBA8,
+            .flags=NVN_TEXTURE_FLAGS_COMPRESSIBLE,.width=1280,.height=720,.depth=1,.levels=1,.samples=1};
+        tex_t z=color; z.serial=932; z.d.format=NVN_FORMAT_DEPTH24_STENCIL8;
+        tex_t out=color; out.serial=933; out.off=0x500000;
+        mtl_tex_init(&color); mtl_tex_init(&z); mtl_tex_init(&out);
+        memcpy((void *)vb,second,sizeof second); memcpy((void *)ib,low,sizeof low);
+        mtl_sub_begin(); state_reset(); used=0;
+        R.rt=(p_set_rt){.n=1,.color={&color},.depth=&z}; R.has_rt=1;
+        R.clear_c[0]=R.clear_d=R.clear_s=1; R.cd=.25; R.cs=37; R.cc[0]=MTLClearColorMake(0,0,1,1);
+        state_op(OP_BIND_PROGRAM,&(p_bind_program){.prog=&prog,.stages=3});
+        state_op(OP_BIND_VATTR,&(p_bind_vattr){.n=1,.st={0x0a}});
+        state_op(OP_BIND_VSTREAM,&(p_bind_vstream){.n=1,.st={{.stride=4}}});
+        state_op(OP_BIND_VBUF1,&(p_bind_vbuf1){.addr=vb,.size=4096});
+        p_viewports vp={.n=1,.v={{0,0,1280,720,0,1}}};
+        record(OP_VIEWPORTS,&vp,sizeof vp);
+        record(OP_SCISSOR,&(p_scissor){960,540,320,180},sizeof(p_scissor));
+        p_draw_idx tri={.prim=4,.itype=1,.count=3,.instances=1,.ibuf=ib};
+        record(OP_DRAW_IDX,&tri,sizeof tri);
+        record(OP_SCISSOR,&(p_scissor){0,0,128,32},sizeof(p_scissor));
+        record(OP_CLEAR_COLOR,&(p_clear_color){.mask=15,.rgba={0,1,0,1}},sizeof(p_clear_color));
+        record(OP_END,NULL,0); mtl_exec(commands);
+        assert(mtl_wait(mtl_sub_commit(),5000000000ull) && !mtl_last_commit_error());
+        id<MTLTexture> surface=tex_mtl(&color), depth=tex_mtl(&z);
+        assert(surface.width==(half?640:1280) && surface.height==(half?360:720));
+        assert(depth.width==1280 && depth.height==720);
+        assert(depth.pixelFormat==MTLPixelFormatDepth32Float_Stencil8);
+        assert(bf_scaled(&color,surface)==half);
+        uint8_t px[64];
+        NVNcopyRegion region={.xoffset=959,.yoffset=539,.width=3,.height=3,.depth=1};
+        memset(px,0xcc,sizeof px); mtl_read_texels(&color,0,0,&region,px,16,48);
+        assert(px[2]==255 && px[0]==0 && px[12]==0xcc && px[18]==255 && px[20]==255 && px[22]==0);
+        region=(NVNcopyRegion){.width=2,.height=2,.depth=1};
+        mtl_read_texels(&color,0,0,&region,px,8,16); assert(px[1]==255 && !px[0] && !px[2]);
+        id<MTLBuffer> ds=[g_dev newBufferWithLength:512 options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb=q_cb();
+        id<MTLBlitCommandEncoder> bl=[cb blitCommandEncoder];
+        for (int plane=0;plane<2;plane++)
+            [bl copyFromTexture:depth sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                sourceSize:MTLSizeMake(1,1,1) toBuffer:ds destinationOffset:plane*256
+                destinationBytesPerRow:256 destinationBytesPerImage:256
+                options:plane?MTLBlitOptionStencilFromDepthStencil:MTLBlitOptionDepthFromDepthStencil];
+        [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        assert(!cb.error && *(float *)ds.contents==.25f && ((uint8_t *)ds.contents)[256]==37);
+        region=(NVNcopyRegion){.xoffset=1276,.yoffset=716,.width=4,.height=4,.depth=1};
+        // A buffer upload to a corner, followed by texture and buffer copies.
+        mtl_sub_begin(); used=0;
+        memset(mem+40960,0x7a,64); memset(mem+41152,0,64);
+        p_copy_b2t upload={.tex=&color,.r=region,.src=base+40960};
+        p_copy_t2t transfer={.src=&color,.dst=&out,.sr=region,.dr=region};
+        p_copy_b2t read={.tex=&color,.r=region,.src=base+41152};
+        record(OP_COPY_B2T,&upload,sizeof upload);
+        record(OP_COPY_T2T,&transfer,sizeof transfer);
+        record(OP_COPY_T2B,&read,sizeof read);
+        record(OP_END,NULL,0); mtl_exec(commands);
+        assert(mtl_wait(mtl_sub_commit(),5000000000ull) && !mtl_last_commit_error());
+        assert(!memcmp(mem+40960,mem+41152,64));
+        assert(tex_mtl(&out).width==1280); // first used as a copy destination
+        mtl_read_texels(&out,0,0,&region,px,16,64); assert(!memcmp(px,mem+40960,64));
+        region=(NVNcopyRegion){.xoffset=1270,.yoffset=710,.width=2,.height=2,.depth=1};
+        mtl_read_texels(&color,0,0,&region,px,8,16); assert(px[0]==255 && !px[2]);
+        MTLScissorRect thin=bf_half_scissor((MTLScissorRect){1279,719,1,1});
+        assert(thin.x==639 && thin.y==359 && thin.width==1 && thin.height==1);
+        tex_t other=color;
+        other.d.width=1920; other.d.height=1080;
+        assert(!bf_scene_candidate(&other,tex_desc(&other,0)));
+        other=color; other.d.flags|=NVN_TEXTURE_FLAGS_IMAGE;
+        assert(!bf_scene_candidate(&other,tex_desc(&other,0)));
+        other=color; other.d.levels=2; assert(!bf_scene_candidate(&other,tex_desc(&other,0)));
+        other=color; other.has_layout=1; assert(!bf_scene_candidate(&other,tex_desc(&other,0)));
+        if (half && bf_trace_uploads) {
+            assert(bf_scene.passes && bf_scene.depth && bf_scene.draws && bf_scene.transfers==3);
+            mtl_set_frame(2400); bf_report();
+        }
+        printf("Scene %lux%lu: scissor, color, depth and all copies passed\n",
+            (unsigned long)surface.width,(unsigned long)surface.height);
+        state_reset(); mtl_tex_release(&color); mtl_tex_release(&z); mtl_tex_release(&out);
+    }
     return 0;
 } }

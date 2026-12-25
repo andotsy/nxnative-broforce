@@ -8,6 +8,10 @@ The host tries a 4096 MiB virtual reservation before graphics startup. Smaller l
 
 By default, low memory headroom selects sparse file backing for the guest heap. The temporary file is unlinked after opening. The host falls back to anonymous pages if the backing is unavailable or would leave less than 2 GiB free. A 3,194 MiB heap needs at least 5,242 MiB available at launch, including the reserve. Check the `[mem] backing=` line to see which mode the host selected. The two requested memory entitlements are in [ios.entitlements](ios.entitlements).
 
+## Unity thread pauses
+
+The host includes the [upstream pause fix](https://github.com/seedds/nxnative/commit/e00d55d454267bb46d201542679fbfbf3ca815c6) and its [regression tests](https://github.com/seedds/nxnative/commit/dbd0a5ecea6a2d14a75b06c94544ca33a2eb5761). Resuming a thread clears its previous pause acknowledgement. A subsequent pause must stop the thread again before Unity can inspect its context. Run the stress test with `make -C dm/host/tests GAME=010060A00B53C000 pause-stress`.
+
 ## Graphics and audio
 
 The build uses the legacy renderer's `a10x` preset on the A10, handheld mode and 764 shader entries. The shader tables contain identifiers and translation metadata. The actual shaders are built from the local game. The CPU staging fallback tracks up to four upload rings with a combined 32 MiB limit. It releases them on shutdown, idle cleanup or resize after checking ownership.
@@ -49,6 +53,12 @@ With `DM_BROFORCE_BATCH_UPDATES=1`, a buffer copy and a later inline update can 
 The `[bf-inline]` line counts 16-bit range checks, false overlaps avoided (`falseHits`), actual overlaps (`realHits`), and draws that still required pending updates to land (`conflicts`). `joinedBlits` counts encoders reused for at least one inline update. `hazards` counts overlaps that required a split. Compare each switch independently with the other set to zero.
 
 ### Device measurements
+
+### Half-resolution scene
+
+With `DM_BROFORCE_HALF_SCENE=1`, the handheld preset renders eligible 1280×720 offscreen color targets at 640×360. The draw viewport and clip rectangles follow the smaller image. Depth and stencil retain their storage, with the render area limited to the color target. Rendering uses one quarter of the original pixels in those passes. Fine details and text drawn into them can look softer. The game still uses its original coordinates for readbacks and texture copies.
+
+The `[bf-scene]` trace reports the number of scaled passes and draws, scaled passes with depth, full-size 720p passes, and full-size transfers for explicit pixel operations. A nonzero `scaledDraws` count confirms the path ran. For an A/B comparison, set `DM_BROFORCE_HALF_SCENE=0` in `Documents/env.txt` and relaunch. This retains the geometry and upload optimizations.
 
 The on-device Metal drawable is capped at 1280 pixels wide to match the handheld picture. UIKit controls keep their native resolution. For a comparison at full display resolution, add `DM_BROFORCE_WIDTH=0` to the app's `Documents/env.txt`. For the original renderer and display resolution together, set `DM_BROFORCE_FAST=0`. Fully quit and relaunch after a change. Remove the override to restore the bundled preset.
 

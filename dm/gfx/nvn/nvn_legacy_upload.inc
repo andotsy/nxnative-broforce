@@ -544,6 +544,12 @@ static void bf_report(void) {
          bf_counts.same_rt,bf_counts.invalidate,bf_counts.ended,bf_counts.coalesced,
          bf_counts.active,bf_counts.candidate,bf_counts.source_busy,bf_counts.boundaries,bf_counts.barrier_bits);
     if (bf_trace_uploads) bf_trace_report(frame);
+    if (bf_trace_uploads && bf_half_scene) {
+        MLOG("[bf-scene] frame=%llu scaledPasses=%u scaledDraws=%u depth=%u native720=%u transfers=%u",
+             (unsigned long long)frame, bf_scene.passes, bf_scene.draws, bf_scene.depth,
+             bf_scene.full, bf_scene.transfers);
+        memset(&bf_scene,0,sizeof bf_scene);
+    }
     start = frame;
     memset(&bf_counts,0,sizeof bf_counts);
 }

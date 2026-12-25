@@ -847,6 +847,10 @@ static uint64_t g_gpu_write_over_epoch;
 static int bf_trace_uploads, bf_defer_geometry, bf_write_ranges, bf_shader_barrier;
 static bfw_tracker bf_live;
 static int bf_index_bytes, bf_batch_updates;
+static int bf_half_scene, bf_half_pass;
+static struct {
+    unsigned passes, draws, depth, full, transfers;
+} bf_scene;
 static struct {
     unsigned checked, avoided, overlap, conflicts;
     unsigned postponed, joined, updates, hazards;
@@ -867,6 +871,10 @@ static int bf_fast(void) {
         bf_defer_geometry = enabled && defer && atoi(defer) == 1;
         const char *ranges = getenv("DM_BROFORCE_WRITE_RANGES");
         bf_write_ranges = enabled && ranges && atoi(ranges)==1;
+        const char *scene = getenv("DM_BROFORCE_HALF_SCENE");
+        bf_half_scene = enabled && scene && !strcmp(scene, "1");
+        if (bf_trace_uploads)
+            MLOG("[bf-scene] internal=%s output=unchanged", bf_half_scene ? "640x360" : "native");
         const char *index_bytes = getenv("DM_BROFORCE_INDEX_BYTES");
         const char *batch_updates = getenv("DM_BROFORCE_BATCH_UPDATES");
         bf_index_bytes = enabled && index_bytes && atoi(index_bytes)==1;
@@ -2588,24 +2596,52 @@ static int legacy_mem_any(const uint8_t *p, uint64_t n) {
     for (; i<n; i++) if(p[i])return 1;
     return 0;
 }
-static int legacy_initial_content(const tex_t *t, id<MTLTexture> mt) {
+static int legacy_initial_data(const tex_t *t, MTLPixelFormat pf) {
     if (!t->mem || !t->pool || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || t->has_layout) return 0;
-    if (t->d.samples>1 || (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) || ((int)mt.pixelFormat>=250 && (int)mt.pixelFormat<=262)) return 0;
+    if (t->d.samples>1 || (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) || ((int)pf>=250 && (int)pf<=262)) return 0;
     int no_cpu=(t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)!=0;
     int uncached=(t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED)!=0;
     static int flush_fill=-1;
     if(flush_fill<0) { const char *e=getenv("DM_NVN_FLUSH_FILL");flush_fill=!e||atoi(e)!=0; }
     if(!no_cpu && !uncached && (!flush_fill || !nvn_flushed(t->mem,t->L.size)))return 0;
     if(!atomic_load(&g_sub_thread_set) || !on_sub_thread() || !legacy_mem_any(t->mem,t->L.size))return 0;
+    return 1;
+}
+static int legacy_initial_content(const tex_t *t, id<MTLTexture> mt) {
+    int no_cpu = (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) != 0;
+    int uncached = (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED) != 0;
     if(pkg_upload(t,NULL,mt,0)!=mt)return 0;
     static unsigned reports;
     if(reports++<8)MLOG("initial pool content: ser=%llu %ux%u format=%#x source=%s",(unsigned long long)t->serial,t->d.width,t->d.height,t->d.format,no_cpu?"CPU_NO_ACCESS":uncached?"CPU_UNCACHED":"CPU-flushed");
     return 1;
 }
-static id<MTLTexture> tex_mtl_(const tex_t *ct);
-static id<MTLTexture> tex_mtl(const tex_t *ct) { AP_B; id<MTLTexture> r = tex_mtl_(ct); AP_E(4); return r; }
+// Round the lower edge down and the upper edge up, including thin clips.
+static MTLScissorRect bf_half_scissor(MTLScissorRect s) {
+    NSUInteger x = s.x / 2, y = s.y / 2;
+    return (MTLScissorRect){ x, y, (s.x+s.width+1)/2-x, (s.y+s.height+1)/2-y };
+}
+// Only the first use as an offscreen attachment can opt a new allocation in.
+// Keep the guest layout and offsets intact. Sampling uses normalized coordinates.
+// Window images are 1920x1080 with a 1280x720 crop and stay full size.
+static int bf_scene_candidate(const tex_t *t, MTLTextureDescriptor *d) {
+    return bf_half_scene && t->d.width == 1280 && t->d.height == 720 &&
+           t->d.target == NVN_TEXTURE_TARGET_2D && t->d.levels == 1 &&
+           t->d.samples <= 1 && t->d.depth <= 1 && !t->has_layout &&
+           !(t->d.flags & ~NVN_TEXTURE_FLAGS_COMPRESSIBLE) &&
+           d.pixelFormat == MTLPixelFormatRGBA8Unorm &&
+           d.storageMode == MTLStorageModePrivate && (d.usage & MTLTextureUsageRenderTarget);
+}
+static int bf_scaled(const tex_t *t, id<MTLTexture> mt) {
+    return bf_half_scene && t && t->d.width == 1280 && t->d.height == 720 &&
+           mt.width == 640 && mt.height == 360;
+}
+static id<MTLTexture> tex_mtl_(const tex_t *ct, int attachment);
+static id<MTLTexture> tex_mtl(const tex_t *ct) { AP_B; id<MTLTexture> r = tex_mtl_(ct, 0); AP_E(4); return r; }
 static uint64_t g_texinfo_ser[8]; static int g_texinfo_n;
-static id<MTLTexture> tex_mtl_(const tex_t *ct) {
+static id<MTLTexture> bf_rt_texture(const tex_t *ct) {
+    AP_B; id<MTLTexture> r = tex_mtl_(ct, 1); AP_E(4); return r;
+}
+static id<MTLTexture> tex_mtl_(const tex_t *ct, int attachment) {
     tex_t *t = (tex_t *)ct;
     if (!t || !t->serial) return nil;
     if (t->magic != MAGIC('T', 'E', 'X', 0)) { RED_ONCE(70, "贴图对象已失效（magic %#x，首例 ser=%llu）：不建 MTLTexture", t->magic, (unsigned long long)t->serial); return nil; }
@@ -2683,10 +2719,21 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct) {
     if (!mt) {
         MTLTextureDescriptor *d = tex_desc(t, 0);
         if (!d) return nil;
+        int initial = legacy_initial_data(t, d.pixelFormat);
+        if (attachment && !initial && bf_scene_candidate(t,d)) {
+            d.width = 640; d.height = 360;
+        }
+        if (bf_half_scene && bf_trace_uploads && t->d.width==1280 && t->d.height==720) {
+            static _Atomic unsigned reports;
+            if (atomic_fetch_add(&reports,1)<12)
+                MLOG("[bf-scene] target=%d fmt=%lu flags=%#x initial=%d size=%lux%lu",
+                     attachment,(unsigned long)d.pixelFormat,t->d.flags,initial,
+                     (unsigned long)d.width,(unsigned long)d.height);
+        }
         mt = [g_dev newTextureWithDescriptor:d];
         if (!mt) { RED_ONCE(2, "建 MTLTexture 失败 %ux%u 格式 %#x 目标 %d", t->d.width, t->d.height, t->d.format, t->d.target); return nil; }
         tex_tag_format(mt, t->d.format);
-        res_add(mt); if (!legacy_initial_content(t, mt)) { uint32_t apf; tex_zero_fill(mt, bc_astc(t, &apf)); }   // register residency before initialization
+        res_add(mt); if (!initial || !legacy_initial_content(t, mt)) { uint32_t apf; tex_zero_fill(mt, bc_astc(t, &apf)); }   // register residency before initialization
     }
     tex_tag_format(mt, t->d.format);
     if (g_allocprof > 0) { static int n; if (n++ < 30 || n % 500 == 0) MLOG("新建贴图（%s）#%d ser=%llu %ux%ux%u 格式 %#x 目标 %d 级 %u 存储 %p", __func__, n, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, t->d.levels, (void *)t->mem); }
@@ -3250,7 +3297,7 @@ static int rt_dup_slot(const p_set_rt *r, int i) {
 }
 static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const view_t *v, int has_v) {
     za_diag_op("render-target", t);
-    id<MTLTexture> base = tex_mtl(t); a.texture = base;
+    id<MTLTexture> base = bf_rt_texture(t); a.texture = base;
     if (base && mtl_fmt_block(base.pixelFormat)) { rt_view_fmt(base, v, has_v); a.texture = nil; return; }   // compressed formats cannot be attached (see rt_view_fmt)
     if (base && nvn_fmt_bc(t->d.format)) {   // the same texture stored decompressed on a GPU without BC: not attached either (see above rt_view_fmt)
         RED_ONCE(78, "渲染目标是压缩格式贴图（无 BC，按解压格式存：Metal 格式 %lu %lux%lu，视图换格式 %d → NVN %#x）：不挂，该附件的绘制落空", (unsigned long)base.pixelFormat, (unsigned long)base.width, (unsigned long)base.height,
@@ -3560,6 +3607,21 @@ static id<MTLRenderCommandEncoder> rp_begin_ex_(int clear_only) {
         g_pass.dfmt = g_pass.hd ? (uint32_t)dt.pixelFormat : 0; g_pass.sfmt = stt ? (uint32_t)stt.pixelFormat : 0;
         if (dt || stt) g_pass.samples = (uint32_t)(dt ? dt : stt).sampleCount;
         pass_dims(pd, (NSUInteger)physical_colors, &g_pass.tw, &g_pass.th);
+        bf_half_pass = 0;
+        if (bf_half_scene && g_pass.tw == 640 && g_pass.th == 360 && R.rt.n &&
+            bf_scaled(R.rt.color[0],pd.colorAttachments[0].texture)) {
+            // Keep the combined depth/stencil allocation intact. Metal limits
+            // tile work to the same area as the reduced color attachment.
+            pd.renderTargetWidth = g_pass.tw;
+            pd.renderTargetHeight = g_pass.th;
+            bf_half_pass = 1;
+            if (bf_trace_uploads) {
+                bf_scene.passes++;
+                bf_scene.depth += pd.depthAttachment.texture != nil;
+            }
+        } else if (bf_half_scene && bf_trace_uploads && g_pass.tw == 1280 && g_pass.th == 720) {
+            bf_scene.full++;
+        }
         if (rt_range_on()) { g_pass.reg_gen = reg0; g_pass.ser_gen = ser0; }
         if (rt_range_on()) { g_pass.range_dirty=dirty0; g_pass.range_color=pd.colorAttachments[0].texture; g_pass.range_depth=pd.depthAttachment.texture; }
         g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;
@@ -3592,12 +3654,16 @@ static id<MTLRenderCommandEncoder> rp_begin_ex_(int clear_only) {
 static void rt_dims(NSUInteger *tw, NSUInteger *th) {
     id<MTLTexture> t0 = nil; NSUInteger level = 0;
     for (int i = 0; i < R.rt.n && i < 8 && !t0; i++) if (R.rt.color[i]) {
-        t0 = tex_mtl(R.rt.color[i]); level = R.rt.has_cview[i] && R.rt.cview[i].set_levels ? R.rt.cview[i].base_level : 0;
+        t0 = bf_rt_texture(R.rt.color[i]); level = R.rt.has_cview[i] && R.rt.cview[i].set_levels ? R.rt.cview[i].base_level : 0;
     }
-    if (!t0 && R.rt.depth) { t0 = tex_mtl(R.rt.depth); level = R.rt.has_dview && R.rt.dview.set_levels ? R.rt.dview.base_level : 0; }
+    if (!t0 && R.rt.depth) { t0 = bf_rt_texture(R.rt.depth); level = R.rt.has_dview && R.rt.dview.set_levels ? R.rt.dview.base_level : 0; }
     if (!t0 && !R.rt.depth) {
         int bare = 1; for (int i = 0; i < R.rt.n; i++) bare &= R.rt.color[i] == NULL;
         if (bare) { bare_dims(tw, th); return; }
+    }
+    // The early scissor test is in guest pixels.
+    if (!level && R.rt.n && bf_scaled(R.rt.color[0],t0)) {
+        *tw = 1280; *th = 720; return;
     }
     *tw = t0 ? mip_extent(t0.width, level) : 1; *th = t0 ? mip_extent(t0.height, level) : 1;
 }
@@ -3623,7 +3689,8 @@ static int scissor_full(const tex_t *t, const view_t *v, int has_v) {
 }
 // Scissored zero clear (see OP_CLEAR_COLOR): land pending clears first, then copy from the zero buffer into the scissor rectangle of the attachment's level / slice in the replay stream's copy encoder. Multisample, 3D, depth / compressed formats are not handled (returns 0 and takes the old path)
 static int clear_rect_zero(int i) {
-    const tex_t *t = R.rt.color[i]; id<MTLTexture> mt = tex_mtl(t); if (!mt) return 0;
+    const tex_t *t = R.rt.color[i]; id<MTLTexture> mt = bf_rt_texture(t);
+    if (!mt || bf_scaled(t,mt)) return 0;   // draw a clipped clear in pass coordinates
     MTLTextureType tt = mt.textureType;
     if (tt == MTLTextureType2DMultisample || tt == MTLTextureType2DMultisampleArray || tt == MTLTextureType3D || tt == MTLTextureTypeTextureBuffer) return 0;
     size_t bpp = mtl_pf_bytes(mt.pixelFormat); if (!bpp) return 0;
@@ -6423,8 +6490,8 @@ static void pso_predict_rest(void) {
         if (!fz_next(&cur, &q, &hq, &aq)) break;
         if (hq.op == OP_SET_RT) {
             const p_set_rt *r = aq; memset(cf, 0, sizeof cf); dfull = sfull = 0; samples = 1;
-            for (int i = 0; i < r->n && i < 8; i++) { id<MTLTexture> t = r->color[i] && !rt_dup_slot(r, i) ? tex_mtl(r->color[i]) : nil; if (t && nvn_fmt_bc(r->color[i]->d.format)) t = nil; if (t) { cf[i] = (uint32_t)rt_view_fmt(t, &r->cview[i], r->has_cview[i]); samples = (uint32_t)t.sampleCount; } }   // BC targets are never attached (see attach)
-            id<MTLTexture> dt = r->depth ? tex_mtl(r->depth) : nil;
+            for (int i = 0; i < r->n && i < 8; i++) { id<MTLTexture> t = r->color[i] && !rt_dup_slot(r, i) ? bf_rt_texture(r->color[i]) : nil; if (t && nvn_fmt_bc(r->color[i]->d.format)) t = nil; if (t) { cf[i] = (uint32_t)rt_view_fmt(t, &r->cview[i], r->has_cview[i]); samples = (uint32_t)t.sampleCount; } }   // BC targets are never attached (see attach)
+            id<MTLTexture> dt = r->depth ? bf_rt_texture(r->depth) : nil;
             if (dt) { MTLPixelFormat f = dt.pixelFormat; samples = (uint32_t)dt.sampleCount;
                 dfull = f != MTLPixelFormatStencil8 ? (uint32_t)f : 0; sfull = (f == MTLPixelFormatStencil8 || f == MTLPixelFormatDepth32Float_Stencil8) ? (uint32_t)f : 0; }
             df = dfull; sf = sfull; continue;
@@ -6448,7 +6515,9 @@ static void pso_predict_rest(void) {
             }
             continue;
         }
-        if (hq.op == OP_CLEAR_COLOR || hq.op == OP_CLEAR_DS) continue;
+        // Scissor lives in R, outside the restored shader state. Pipeline
+        // prediction must not apply a later clip to the current draw.
+        if (hq.op == OP_SCISSOR || hq.op == OP_CLEAR_COLOR || hq.op == OP_CLEAR_DS) continue;
         state_op(hq.op, aq);
     }
     (void)df; (void)sf;
@@ -8354,8 +8423,9 @@ frz_plain:;
     enc_r_dss(en, cur_ds); g_enc_dss = cur_ds;
     { uint32_t sr = g_rt_ovr && g_pass.hs ? (g_rt_ovr == 3 ? 0x40 : 0) : S.st_ref[0];   // enc_r_stencil_ref sends the front value only
       if (!(g_ed.ok & ED_SREF) || g_ed.sref != sr) { enc_r_stencil_ref(en, sr, sr); g_ed.sref = sr; g_ed.ok |= ED_SREF; } }
-    // Viewport / scissor (clamped within the target size)
+    // Clip in guest coordinates before converting to Metal pixels.
     NSUInteger tw = g_pass.tw, th = g_pass.th;
+    if (bf_half_pass) { tw *= 2; th *= 2; }
     // When the UI rectangle does not touch the top edge of the picture (iPad true full screen: the UI is laid out at 16:9 at the bottom of the picture, see dm/host/dm_uiscreen.c), UI draws are shifted down as a whole: a vertical offset is added to the projection matrix (ui_mat_patch), and the scissor moves down with it.
     // A UI draw = 4 vertices, 2 attributes, 20-byte vertices, in a pass of its own and composited at end of frame (measured: startup loading, character select, character creation, entering-game loading, in-game, open panel, and full-screen map never mix in other draws).
     // When the matrix cannot be read this time (there are still unlanded writes in this submit), fall back to moving the viewport: same position, except that widgets lifted to the top get clipped by the viewport's top edge this one time.
@@ -8368,6 +8438,7 @@ frz_plain:;
     if (moff != g_ui_moff) { g_ui_moff = moff; g_args_dirty[0] = 1; }
     { MTLViewport v = S.has_vp ? (MTLViewport){S.vp[0][0], S.vp[0][1] + vo, S.vp[0][2], S.vp[0][3] * vs, S.dr[0], S.dr[1]} : (MTLViewport){0, vo, tw, th * vs, 0, 1};
       if (atomic_load_explicit(&g_origin_ll, memory_order_relaxed)) { v.originY += v.height; v.height = -v.height; }   // lower-left origin (see g_origin_ll)
+      if (bf_half_pass) { v.originX *= .5; v.originY *= .5; v.width *= .5; v.height *= .5; }
       if (!(g_ed.ok & ED_VP) || memcmp(&g_ed.vp, &v, sizeof v)) { enc_r_viewport(en, v); g_ed.vp = v; g_ed.ok |= ED_VP; } }
     MTLScissorRect sc = {0, 0, tw, th};
     if (R.has_sc) {
@@ -8376,6 +8447,7 @@ frz_plain:;
         if (x1 <= x0 || y1 <= y0) { PD("Z %llu 绘制跳过：剪裁为空（%d,%d %dx%d，目标 %lux%lu）", g_stat_pass, R.sc.x, R.sc.y, R.sc.w, R.sc.h, (unsigned long)tw, (unsigned long)th); return; }
         sc = (MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)};
     }
+    if (bf_half_pass) sc = bf_half_scissor(sc);
     if (!(g_ed.ok & ED_SC) || memcmp(&g_ed.sc, &sc, sizeof sc)) { enc_r_scissor(en, sc); g_ed.sc = sc; g_ed.ok |= ED_SC; }
     if (S.poly.cull == NVN_FACE_FRONT_AND_BACK) { PD("Z %llu 绘制跳过：两面全剔", g_stat_pass); return; }
     static int diag_no_cull = -1;
@@ -8415,6 +8487,7 @@ frz_plain:;
         }
     }
     g_stat_draw++;
+    if (bf_half_pass && bf_trace_uploads) bf_scene.draws++;
     pixel_history_draw(pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-");
     { static int tg; if (!tg) { tg = 1; const char *e = getenv("DM_TEST_GHOST"); float v[8];   // Test switch DM_TEST_GHOST=px,py,gx,gy,gw,gh,cx,cy (normalized; press point, grid, center of the drag-follow image): turns on the drag-follow image directly without going through the front end (for Mac host screenshot verification)
         if (e && sscanf(e, "%f,%f,%f,%f,%f,%f,%f,%f", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) == 8) mtl_ui_ghost(1, v[0], v[1], &v[2], v[6], v[7]); } }
@@ -8673,10 +8746,10 @@ static void dispatch(const p_dispatch *dp) {
     bright_lut(cs);   // 3D picture brightening: rewrite after the game finishes computing the color lookup table
 }
 // GPU: texture -> buffer (row stride taken from SetCopyRowStride, layer stride from SetCopyImageStride, 0 = tightly packed)
-static void copy_t2b(const p_copy_b2t *c) {
+static void copy_t2b_resolved(const p_copy_b2t *c, id<MTLTexture> resolved) {
     za_diag_op("copy-texture-to-buffer", c->tex);
     if (c->tex) xv_check(c->tex->serial, c->has_view && c->view.set_levels ? c->view.base_level : 0, c->has_view && c->view.set_layers ? c->view.min_layer : 0, "贴图读缓冲");
-    id<MTLTexture> t = tex_mtl(c->tex);
+    id<MTLTexture> t = resolved ?: tex_mtl(c->tex);
     if (!t) return;
     int bw, bh, bpb = nvn_fmt_bpb(c->tex->d.format, &bw, &bh);
     unsigned level = c->has_view && c->view.set_levels ? c->view.base_level : 0, layer0 = c->has_view && c->view.set_layers ? c->view.min_layer : 0;
@@ -8745,6 +8818,29 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
         memset(dst, 0, img * nz); return;
     }
     mtl_finish_gpu();
+    if (bf_scaled(t, mt)) {
+        // CPU reads use the original row stride, including odd-offset regions.
+        if (level || layer0 || nz != 1 || r->zoffset || r->xoffset < 0 || r->yoffset < 0 ||
+            r->width <= 0 || r->height <= 0 || r->width > 1280-r->xoffset ||
+            r->height > 720-r->yoffset || bpb != 4) return;
+        NSUInteger pitch = mt.width * 4;
+        id<MTLBuffer> tmp = [g_dev newBufferWithLength:pitch*mt.height options:MTLResourceStorageModeShared];
+        if (!tmp) {
+            for (int y=0; y<r->height; y++) memset(dst+y*row,0,wb);
+            return;
+        }
+        id<MTLCommandBuffer> cb = q_cb();
+        id<MTLBlitCommandEncoder> b = enc_b_begin(cb);
+        enc_b_copy_texture_buffer(b,mt,0,0,MTLOriginMake(0,0,0),MTLSizeMake(mt.width,mt.height,1),
+                                  tmp,0,pitch,pitch*mt.height);
+        enc_b_end(b); [cb commit]; [cb waitUntilCompleted];
+        for (int y=0; y<r->height; y++) {
+            const uint8_t *src = (const uint8_t *)tmp.contents + ((r->yoffset+y)/2)*pitch;
+            for (int x=0; x<r->width; x++)
+                memcpy(dst + y*row + x*4,src + ((r->xoffset+x)/2)*4,4);
+        }
+        return;
+    }
     id<MTLBuffer> buf = [g_dev newBufferWithLength:wb * hb * nz options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = enc_b_begin(cb);
     for (int z = 0; z < nz; z++)
@@ -8754,10 +8850,10 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
     for (int z = 0; z < nz; z++) for (size_t y = 0; y < hb; y++) memcpy(dst + z * img + y * row, (uint8_t *)buf.contents + z * wb * hb + y * wb, wb);
     }
 }
-static void copy_b2t(const p_copy_b2t *c) {
+static void copy_b2t_resolved(const p_copy_b2t *c, id<MTLTexture> resolved) {
     za_diag_op("copy-buffer-to-texture", c->tex);
     if (c->tex) zskip_del(c->tex->serial);
-    id<MTLTexture> t = tex_mtl(c->tex);
+    id<MTLTexture> t = resolved ?: tex_mtl(c->tex);
     PD("C ser=%llu", c->tex->serial);
     if (!t) return;
     int bw, bh, bpb = nvn_fmt_bpb(c->tex->d.format, &bw, &bh);
@@ -8910,7 +9006,7 @@ static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsign
     return 1;
 }
 // GPU: texture -> texture (previously mislisted as a no-op, 3 times per frame on the character select page). Same size, not mirrored, same format -> blit layer by layer; the other semantics (scaling with filtering, mirroring, format change) cannot be expressed by blit: report a failure, to be implemented
-static void copy_t2t(const p_copy_t2t *c) {
+static void copy_t2t_resolved(const p_copy_t2t *c, id<MTLTexture> src, id<MTLTexture> dst) {
     za_diag_op("copy-texture-source", c->src); za_diag_op("copy-texture-destination", c->dst);
     if (c->src) xv_check(c->src->serial, c->has_sv && c->sv.set_levels ? c->sv.base_level : 0, c->has_sv && c->sv.set_layers ? c->sv.min_layer : 0, "贴图拷贝源");
     rp_flush();   // Land the pending pure-clear render pass first (zero-source candidates only enter the set when the render pass ends); the blit() below would end the render pass anyway
@@ -8921,7 +9017,7 @@ static void copy_t2t(const p_copy_t2t *c) {
         int ss = c->has_sv && c->sv.set_layers ? c->sv.min_layer : 0, ds = c->has_dv && c->dv.set_layers ? c->dv.min_layer : 0;
         if (zskip_has(c->src->serial, sl, ss)) zskip_add(c->dst->serial, dl, ds);
     }
-    id<MTLTexture> s = tex_mtl(c->src), d = tex_mtl(c->dst);
+    id<MTLTexture> s = src ?: tex_mtl(c->src), d = dst ?: tex_mtl(c->dst);
     PD("T src=%llu dst=%llu %dx%dx%d→%dx%dx%d flags=%#x", c->src->serial, c->dst->serial, c->sr.width, c->sr.height, c->sr.depth, c->dr.width, c->dr.height, c->dr.depth, c->flags);
     if (!s || !d) return;
     gpu_tex_mark(c->dst->serial);
@@ -8994,10 +9090,10 @@ static void copy_t2t(const p_copy_t2t *c) {
 // GPU: clear a texture region with the given value (previously mislisted as a no-op, called 5 times at initialization; the initial value of a Metal private texture is undefined, and the game relies on the cleared initial value).
 // Whole level and whole face, all four channels written -> open one clear-only render pass per layer / depth slice (the hardware converts the clear value by the texture format, including integer and depth);
 // view with changed format: clear on a view of that format; partial region, partial channels, compressed / packaged textures (no render target usage): report a failure, to be implemented
-static void clear_tex(const p_clear_tex *c) {
+static void clear_tex_resolved(const p_clear_tex *c, id<MTLTexture> resolved) {
     za_diag_op("clear-texture", c->tex);
     if (c->tex) zskip_del(c->tex->serial);
-    id<MTLTexture> t = tex_mtl(c->tex);
+    id<MTLTexture> t = resolved ?: tex_mtl(c->tex);
     PD("X ser=%llu 视图格式 %#x 区域 %d,%d,%d %dx%dx%d 掩码 %#x %s %g,%g,%g,%g", c->tex->serial, c->has_view && c->view.set_format ? c->view.format : -1, c->r.xoffset, c->r.yoffset, c->r.zoffset, c->r.width, c->r.height, c->r.depth, c->mask,
        c->is_uint ? "ui" : "f", c->is_uint ? (double)c->c.u[0] : c->c.f[0], c->is_uint ? (double)c->c.u[1] : c->c.f[1], c->is_uint ? (double)c->c.u[2] : c->c.f[2], c->is_uint ? (double)c->c.u[3] : c->c.f[3]);
     if (!t) return;
@@ -9036,6 +9132,60 @@ static void clear_tex(const p_clear_tex *c) {
         else rp.colorAttachments[0].clearColor = c->is_uint ? MTLClearColorMake(c->c.u[0], c->c.u[1], c->c.u[2], c->c.u[3]) : MTLClearColorMake(c->c.f[0], c->c.f[1], c->c.f[2], c->c.f[3]);
         ser_gate(); enc_r_end(enc_r_begin(rp));
     }
+}
+
+// A guest transfer addresses individual pixels. Use a temporary full-size
+// image for the operation and restore the scaled target after a write.
+// The two normal paths (rendering and shader sampling) need no extra copy.
+static int bf_resize(id<MTLTexture> from, id<MTLTexture> to) {
+    NVNcopyRegion a = {.width=(int)from.width, .height=(int)from.height, .depth=1};
+    NVNcopyRegion b = {.width=(int)to.width, .height=(int)to.height, .depth=1};
+    return copy_t2t_draw(from,to,0,0,0,0,&a,&b,0,0);
+}
+static id<MTLTexture> bf_transfer(const tex_t *t, id<MTLTexture> mt) {
+    if (!bf_scaled(t,mt)) return mt;
+    MTLTextureDescriptor *d = tex_desc(t,0);
+    if (!d) return nil;
+    d.usage |= MTLTextureUsagePixelFormatView;
+    id<MTLTexture> tmp = [g_dev newTextureWithDescriptor:d];
+    if (!tmp) { MLOG("[bf-scene] temporary allocation failed"); return nil; }
+    res_add(tmp);
+    defer_obj_release(tmp);
+    if (!bf_resize(mt,tmp)) { MLOG("[bf-scene] expansion failed"); return nil; }
+    if (bf_trace_uploads) bf_scene.transfers++;
+    return tmp;
+}
+static void bf_transfer_end(id<MTLTexture> raw, id<MTLTexture> tmp) {
+    if (tmp && tmp != raw && !bf_resize(tmp,raw)) MLOG("[bf-scene] writeback failed");
+}
+static int bf_transfer_candidate(const tex_t *t) {
+    return bf_half_scene && t && t->d.width == 1280 && t->d.height == 720;
+}
+static void copy_t2b(const p_copy_b2t *c) {
+    if (!bf_transfer_candidate(c->tex)) return copy_t2b_resolved(c,nil);
+    id<MTLTexture> tmp = bf_transfer(c->tex,tex_mtl(c->tex));
+    if (tmp) copy_t2b_resolved(c,tmp);
+}
+static void copy_b2t(const p_copy_b2t *c) {
+    if (!bf_transfer_candidate(c->tex)) return copy_b2t_resolved(c,nil);
+    id<MTLTexture> raw = tex_mtl(c->tex), tmp = bf_transfer(c->tex,raw);
+    if (tmp) copy_b2t_resolved(c,tmp);
+    bf_transfer_end(raw,tmp);
+}
+static void copy_t2t(const p_copy_t2t *c) {
+    if (!bf_transfer_candidate(c->src) && !bf_transfer_candidate(c->dst))
+        return copy_t2t_resolved(c,nil,nil);
+    id<MTLTexture> src = bf_transfer(c->src,tex_mtl(c->src));
+    if (!src) return;
+    id<MTLTexture> raw = tex_mtl(c->dst), tmp = bf_transfer(c->dst,raw);
+    if (tmp) copy_t2t_resolved(c,src,tmp);
+    bf_transfer_end(raw,tmp);
+}
+static void clear_tex(const p_clear_tex *c) {
+    if (!bf_transfer_candidate(c->tex)) return clear_tex_resolved(c,nil);
+    id<MTLTexture> raw = tex_mtl(c->tex), tmp = bf_transfer(c->tex,raw);
+    if (tmp) clear_tex_resolved(c,tmp);
+    bf_transfer_end(raw,tmp);
 }
 
 // Context description of one submit (mtl_sub_commit takes one per submit and prints it into the failure line when the command buffer errors): for the GPU memory fault on the first frame entering Travincal, the failure line had only the sequence number and error code, and it was impossible to tell what was in that submit
@@ -9319,10 +9469,13 @@ static id<MTLDepthStencilState> clr_dss(int dw, unsigned sm) {
 static int clr_scissor(MTLScissorRect *sc) {
     NSUInteger tw = g_pass.tw, th = g_pass.th; *sc = (MTLScissorRect){0, 0, tw, th};
     if (!R.has_sc) return tw && th;
+    if (bf_half_pass) { tw *= 2; th *= 2; }
     long x0 = R.sc.x < 0 ? 0 : R.sc.x, y0 = R.sc.y < 0 ? 0 : R.sc.y, x1 = (long)R.sc.x + R.sc.w, y1 = (long)R.sc.y + R.sc.h;
     if (x1 > (long)tw) x1 = (long)tw; if (y1 > (long)th) y1 = (long)th;
     if (x1 <= x0 || y1 <= y0) return 0;
-    *sc = (MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)}; return 1;
+    *sc = (MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)};
+    if (bf_half_pass) *sc = bf_half_scissor(*sc);
+    return 1;
 }
 static void clr_tri(id<MTLRenderCommandEncoder> en, id<MTLRenderPipelineState> ps, id<MTLDepthStencilState> ds, MTLScissorRect sc, const uint32_t val[4], float z, uint32_t sref) {
     id<MTLBuffer> b; size_t o = arena_alloc(32, &b); uint8_t *p = (uint8_t *)b.contents + o; memcpy(p, val, 16); memset(p + 16, 0, 16); memcpy(p + 16, &z, 4);
