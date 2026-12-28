@@ -51,8 +51,11 @@ int main(int argc,char **argv){
     limit=atoi(argv[1]); int mode=atoi(argv[2]);
     setenv("DM_GUEST_FILE",mode?"1":"0",1);failfile=mode==2;
     if(mode==3)unsetenv("TMPDIR");
-    assert(bf_file_wanted(NULL,3285*MIB,2000*MIB));
-    assert(!bf_file_wanted(NULL,1024*MIB,1600*MIB));
+    assert(bf_file_wanted(NULL,3285*MIB,2000*MIB,0));
+    assert(!bf_file_wanted(NULL,1024*MIB,1600*MIB,0));
+    // A lifted limit keeps the heap in ordinary memory; an explicit choice still wins
+    assert(!bf_file_wanted(NULL,3285*MIB,2000*MIB,2997));
+    assert(bf_file_wanted("1",3285*MIB,2000*MIB,2997) && !bf_file_wanted("0",3285*MIB,2000*MIB,0));
     assert(!bf_disk_ok(5*1024*MIB-1,3072*MIB));
     assert(bf_disk_ok(5*1024*MIB,3072*MIB));
     mem_init(); unsigned count=probed;

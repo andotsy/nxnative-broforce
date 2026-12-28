@@ -52,6 +52,14 @@ static void bf_start_memory_trace(void) {
     });
     dispatch_resume(bf_memory_timer);
 }
+// A lifted memory limit (guest_heap_backing.inc) is set again whenever the app becomes active: the system may restore its own on that change
+void dm_broforce_limit_reapply(void);
+static void bf_limit_watch(void) {
+    static id token;
+    if (token) return;
+    token=[NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil
+                                                   usingBlock:^(NSNotification *n){ (void)n; dm_broforce_limit_reapply(); }];
+}
 #endif
 
 extern char **environ;
@@ -231,6 +239,7 @@ static int boot_env(void) {
     setenv("DM_ENV_LAUNCH_KEYS", [from_launch componentsJoinedByString:@" "].UTF8String, 1);   // and what the launch environment set (docs/frontends.md, Saved choices)
 #if DM_GAME_PROGRAM_ID == 0x010060A00B53C000ull
     bf_start_memory_trace();
+    bf_limit_watch();
 #endif
     front_hud_env();   // an env file's DM_METAL_HUD; nothing in this process makes a Metal device before startGame (front_ios.m), which applies the launcher's
     dm_thread_dump_start();   // DM_THREAD_DUMP: the guest threads' waits and last SVC, for a thread that spins
