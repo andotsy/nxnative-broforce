@@ -138,6 +138,21 @@ static int g_pq_inflight;   // Under g_pq_mu: number of presents committed to th
 // Under g_pq_mu: claim the layer before attaching a display link, and keep each
 // classic frame protected from dequeue until its scheduled present call returns.
 static int g_link_owns_layer, g_classic_pending;
+// The classic present path (no display link: before iOS 17) takes each drawable and commits each present's blit on the present thread, when a drawable is free.
+// The game meanwhile runs up to a whole swap chain ahead, so a blit that waited for a drawable is committed behind the rendering of the frames after it,
+// and its frame reaches the screen only when those have run: on the iPad 7 (Broforce, 15.5 ms of GPU per frame) 50 ms from the present call to the blit's commit,
+// 10-20 ms more behind later frames on the GPU, 80 ms in all, and 40-48 frames a second shown where the GPU had time for about 58.
+// g_dm_present_ordered (DM_PRESENT_ORDERED, classic path only): 1 = the next nvnWindowAcquireTexture waits until every queued present has its blit committed,
+// so each frame's blit runs right after its own rendering; 2 = it also waits until the present before the newest has finished on the GPU, which keeps at most
+// two frames in flight: one on the GPU and the one being prepared. 0 = neither, as before.
+// Tried and dropped: taking the drawable only once the frame's own rendering has finished and committing the blit on a command queue of its own. At a full-size Broforce scene
+// (15 ms of GPU work) it showed 41.6-47.9 frames a second against 48.3-48.7 for mode 2 in the same run; the game's own threads set the pace there, not the drawable.
+// Default 2: same level, same 15.5 ms of GPU work, alternated every 180 frames
+// in one run: 50.8 -> 59.6 frames a second, frames over 20 ms 59% -> 1%, present call to screen 76 -> 42 ms (modes 1 and 2 within noise of each other; 2 holds less latency).
+int g_dm_present_ordered = 2;
+int g_dm_present_mindur = 1;   // DM_PRESENT_MINDUR=0: classic presents use -present, not -presentAfterMinimumDuration: (for measurement)
+static uint64_t g_pq_committed;   // under g_pq_mu: the highest ticket whose blit has been committed to the GPU queue
+
 int g_dm_present_link;   // Present pacing mode (runtime value of DM_PRESENT_LINK, modified directly during same-process alternating measurement): 0 = acquire the drawable itself; 1 = display link at 60 Hz; 2 = display link at 120 Hz, the game presents a frame every other display-link tick
 static int g_present_latency = 1;
 static uint64_t g_pq_done;
@@ -547,7 +562,7 @@ void mtl_init(void) {
     g_alloc_n = 3;
     { void crash_set_wait_dump(void (*fn)(void)); void mtl_wait_state_dump(void); crash_set_wait_dump(mtl_wait_state_dump); }
     for (int i = 0; i < 3; i++) {
-        g_present_uv[i] = [g_dev newBufferWithLength:sizeof(float) * 8 options:MTLResourceStorageModeShared];
+        g_present_uv[i] = [g_dev newBufferWithLength:sizeof(float) * 12 options:MTLResourceStorageModeShared];
         if (!g_present_uv[i]) MDIE("建立出图 UV 缓冲[%d] 失败", i);
         res_add(g_present_uv[i]);
         g_bloomq_const[i] = [g_dev newBufferWithLength:sizeof(float) * 8 options:MTLResourceStorageModeShared];
@@ -847,7 +862,26 @@ static uint64_t g_gpu_write_over_epoch;
 static int bf_trace_uploads, bf_defer_geometry, bf_write_ranges, bf_shader_barrier;
 static bfw_tracker bf_live;
 static int bf_index_bytes, bf_batch_updates;
+static void (*g_ui_rect_fn)(double *y, double *h);
 static int bf_half_scene, bf_half_pass;
+static int bf_pass_reuse, bf_wide_queue, bf_window_pass;
+// Off unless set: DM_BROFORCE_STORE_UNWRITTEN (sd_finish) and DM_BROFORCE_INPASS_CLEAR (OP_CLEAR_DS). Plain ints,
+// read where each decision is made, so DM_NVN_UB can alternate them within one run (ub_var).
+static int bf_store_unwritten, bf_inpass_clear;
+static struct {
+    unsigned window_passes, window_splits, window_clears;
+    unsigned over32, peak_queue;
+    unsigned stores_skipped, inpass_clears;
+    uint64_t store_bytes_skipped;
+} bf_pass_stats;
+// Why render passes end, for the 300-frame report: the source line of every rp_end() that closed an open pass
+// (negative: a line of nvn_legacy_upload.inc), and for the fast path's own boundary the command that forced it.
+enum { BF_END_SITES = 48 };
+static struct { int line; unsigned n; } bf_end_sites[BF_END_SITES];
+static unsigned bf_end_other;
+static struct { unsigned set_rt, draw, update_ub, barrier, clear, end, other, other_op; } bf_end_ops;
+enum { BF_QUEUE_BASE = 32, BF_QUEUE_MAX = 64 };
+static unsigned bf_queue_limit(void) { return bf_wide_queue ? BF_QUEUE_MAX : BF_QUEUE_BASE; }
 static struct {
     unsigned passes, draws, depth, full, transfers;
 } bf_scene;
@@ -871,6 +905,17 @@ static int bf_fast(void) {
         bf_defer_geometry = enabled && defer && atoi(defer) == 1;
         const char *ranges = getenv("DM_BROFORCE_WRITE_RANGES");
         bf_write_ranges = enabled && ranges && atoi(ranges)==1;
+        const char *reuse = getenv("DM_BROFORCE_PASS_REUSE");
+        const char *wide = getenv("DM_BROFORCE_WIDE_QUEUE");
+        bf_pass_reuse = enabled && reuse && !strcmp(reuse,"1");
+        bf_wide_queue = enabled && wide && !strcmp(wide,"1");
+        const char *unwritten = getenv("DM_BROFORCE_STORE_UNWRITTEN");
+        const char *inpass = getenv("DM_BROFORCE_INPASS_CLEAR");
+        bf_store_unwritten = enabled && unwritten && !strcmp(unwritten,"1");
+        bf_inpass_clear = enabled && inpass && !strcmp(inpass,"1");
+        if (bf_trace_uploads)
+            MLOG("[bf-pass] reuse=%d queue=%u storeUnwritten=%d inPassClear=%d",
+                 bf_pass_reuse,bf_queue_limit(),bf_store_unwritten,bf_inpass_clear);
         const char *scene = getenv("DM_BROFORCE_HALF_SCENE");
         bf_half_scene = enabled && scene && !strcmp(scene, "1");
         if (bf_trace_uploads)
@@ -1061,7 +1106,8 @@ void mtl_sub_begin(void) {
     void arena_begin(void); arena_begin();
 }
 
-static void rp_end(void);
+static void rp_end_(int line);
+#define rp_end() rp_end_(__LINE__)   // the call site goes into PASSDUMP ("w" lines) and the fast path's [bf-ends] report
 extern int g_frz_on; static int g_frz_state;   // World freeze: the state latched for this frame (0 normal / 1 full frame / 2 frozen frame), see the note above frz_op
 // DM_NVN_PASSGPU_SERIAL=1 (for measurement): before creating each encoder on the main command buffer, encode 'signal n+1 → wait for signal n+1' - the signal is only raised once all prior work has completed,
 // so the following encoder starts only after the previous one has fully finished; on TBDR passes no longer overlap in the pipeline, and the per-pass start-to-end span of DM_NVN_PASSGPU is that pass's exclusive time (the whole-frame total is inflated; look only at relative cost)
@@ -1080,8 +1126,11 @@ static id<MTLFence> g_pass_order_fence;
 static __unsafe_unretained id g_pass_order_encoder;
 static int g_pass_order_kind, g_pass_order_valid;
 static uint64_t g_pass_order_waits, g_explicit_barriers;
+int g_pass_fence = 1;   // DM_NVN_PASS_FENCE=0 (for measurement only): no explicit fence between encoders, Metal's own tracking orders them. Wrong where guest memory is aliased
 static void legacy_order_begin(id e, int kind, id<MTLCommandBuffer> cb) {
     if (!e || !on_sub_thread() || cb != g_cb) return;
+    { static int read_env; if (!read_env) { read_env = 1; const char *v = getenv("DM_NVN_PASS_FENCE"); if (v && !atoi(v)) { g_pass_fence = 0; MLOG("[RED] DM_NVN_PASS_FENCE=0: encoders are not fenced against each other (measurement only)"); } } }
+    if (!g_pass_fence) { g_pass_order_valid = 0; g_pass_order_encoder = nil; return; }
     if (!g_pass_order_fence) { g_pass_order_fence = [g_dev newFence]; MLOG("legacy Metal pass ordering: explicit render/compute/blit fence for aliased guest resources"); }
     if (g_pass_order_valid) {
         if (kind == 1) [(id<MTLRenderCommandEncoder>)e waitForFence:g_pass_order_fence beforeStages:MTLRenderStageVertex];
@@ -1152,7 +1201,9 @@ static void legacy_bind_buffer(id<MTLRenderCommandEncoder> e, int fragment, NSUI
         if (fragment) [e setFragmentBufferOffset:off atIndex:index]; else [e setVertexBufferOffset:off atIndex:index];
     } else if (fragment) [e setFragmentBuffer:b offset:off atIndex:index]; else [e setVertexBuffer:b offset:off atIndex:index];
 }
+static void bcb_flush(void);   // batched buffer copies (below): encoded before the next encoder of the submission begins
 static inline id<MTLRenderCommandEncoder> enc_r_begin(MTLRenderPassDescriptor *d) {
+    bcb_flush();
     memset(&g_legacy_state, 0, sizeof g_legacy_state);
     id<MTLRenderCommandEncoder> e = [g_cb renderCommandEncoderWithDescriptor:d];
     if (e) nvn_resource_usage_begin(&g_legacy_use);
@@ -1225,11 +1276,13 @@ static inline void enc_r_draw_indexed_indirect(id<MTLRenderCommandEncoder> e, MT
     [e drawIndexedPrimitives:p indexType:t indexBuffer:ib indexBufferOffset:io indirectBuffer:a indirectBufferOffset:ao];
 }
 static inline id<MTLComputeCommandEncoder> enc_c_begin(MTLComputePassDescriptor *d) {
+    bcb_flush();
     id<MTLComputeCommandEncoder> e = d ? [g_cb computeCommandEncoderWithDescriptor:d] : [g_cb computeCommandEncoder];
     if (e) nvn_resource_usage_begin(&g_legacy_use);
     legacy_order_begin(e, 2, g_cb); return e;
 }
 static inline id<MTLComputeCommandEncoder> enc_c_begin_concurrent(id<MTLCommandBuffer> cb) {
+    if (cb == g_cb) bcb_flush();
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     if (e) nvn_resource_usage_begin(&g_legacy_use);
     return e;
@@ -1238,7 +1291,7 @@ static inline void enc_c_end(id e) { m4_end(e); }
 static inline void enc_c_pso(id e, id<MTLComputePipelineState> p) { [e setComputePipelineState:p]; }
 static inline void enc_c_args(id e, uint64_t gpu, NSUInteger i) { NSUInteger off; id<MTLBuffer> b = legacy_buffer_at(gpu, &off); if (gpu && !b) MDIE("【红】Unregistered compute argument address"); [e setBuffer:b offset:off atIndex:i]; }
 static inline void enc_c_dispatch(id e, MTLSize n, MTLSize t) { [e dispatchThreadgroups:n threadsPerThreadgroup:t]; }
-static inline id enc_b_begin(id cb) { id e = [cb blitCommandEncoder]; legacy_order_begin(e, 3, cb); return e; }
+static inline id enc_b_begin(id cb) { if (cb == g_cb) bcb_flush(); id e = [cb blitCommandEncoder]; legacy_order_begin(e, 3, cb); return e; }
 static inline void enc_b_end(id e) { m4_end(e); }
 static inline void enc_b_copy_buffer(id e, id<MTLBuffer> s, NSUInteger so, id<MTLBuffer> d, NSUInteger doff, NSUInteger n) { [e copyFromBuffer:s sourceOffset:so toBuffer:d destinationOffset:doff size:n]; }
 static inline void enc_b_copy_buffer_texture(id e, id<MTLBuffer> s, NSUInteger so, NSUInteger row, NSUInteger img, MTLSize z, id<MTLTexture> d, NSUInteger sl, NSUInteger lv, MTLOrigin o) { [e copyFromBuffer:s sourceOffset:so sourceBytesPerRow:row sourceBytesPerImage:img sourceSize:z toTexture:d destinationSlice:sl destinationLevel:lv destinationOrigin:o]; }
@@ -1256,7 +1309,7 @@ static int bf_blit_hold, bf_blit_incomplete;
 static uint64_t g_blit_splits;
 uint64_t mtl_blit_splits(void) { return g_blit_splits; }
 static int enc_open(void);
-static id<MTLBlitCommandEncoder> blit_raw(void) { blit_note(); if (enc_open()) g_blit_splits++; rp_end(); if (!g_blit) { ser_gate(); g_blit = enc_b_begin(g_cb); g_bw_n = 0; g_blit_ops = 0; bf_blit_hold = bf_blit_incomplete = 0; } return g_blit; }
+static id<MTLBlitCommandEncoder> blit_raw(void) { blit_note(); if (enc_open()) g_blit_splits++; rp_end(); bcb_flush(); if (!g_blit) { ser_gate(); g_blit = enc_b_begin(g_cb); g_bw_n = 0; g_blit_ops = 0; bf_blit_hold = bf_blit_incomplete = 0; } return g_blit; }
 static void blit_barrier(void) {
     bf_blit_incomplete = 1;
     g_bw_n = 0; g_blit_ops = 0; g_blit_barriers++;
@@ -1283,13 +1336,111 @@ static id<MTLBlitCommandEncoder> blit(void) {
     return e;
 }
 
+// ---------- Batched buffer copies (DM_NVN_COPY_BATCH) ----------
+// NVN applies a buffer copy or an inline uniform update in command order, so each one is a GPU copy between two passes. As commands of a blit encoder they are
+// expensive on the older Apple GPUs: on the iPad 7 (A10) the time between two render passes grows by about 30 us per copy and 35 us per KiB copied, and Broforce
+// uploads the vertices, the indices and a uniform block of nearly every draw this way (about 160 copies a frame at 84 draws: 9 of the frame's 15.5 ms of GPU time
+// lay between the passes, the passes themselves took 5.7 ms). With the switch on, the copies that arrive between two encoders are collected and encoded as one
+// compute dispatch (up to four source and four destination buffers each) just before the next encoder of the submission begins (enc_*_begin) or the submission is committed: one thread per 32-bit
+// word, each finding its copy in a table by binary search. The order the game gave is kept: a copy that reads or writes what an earlier copy of the batch writes,
+// or writes what one reads, closes the batch first, so the copies of one batch do not depend on each other; any other blit (a texture copy, a fill) closes it too
+// (blit_raw). A copy that is not word-aligned goes the old way. The encoder takes the same pass-order fence as the blit encoder it replaces.
+int g_copy_batch = -1;   // -1 until the environment is read; 0 off; n > 0: batch when at least n copies are waiting, fewer go to a blit encoder as before
+enum { BCB_MAX = 512 };
+typedef struct { id<MTLBuffer> s, d; uint64_t rlo, rhi, wlo, whi; uint32_t so, doff, words; } bcb_ent;   // offsets and length in 32-bit words; guest ranges as blit_buf takes them (0, 0: not guest memory)
+static bcb_ent g_bcb[BCB_MAX]; static int g_bcb_n, g_bcb_busy;
+static struct { uint64_t batches, dispatches, copies, bytes, unaligned, conflicts, small; } g_bcb_stat;
+static size_t arena_alloc(size_t n, __strong id<MTLBuffer> *buf); static inline void args_dirty_all(void);
+static id<MTLComputeCommandEncoder> pg_compute(void);   // a compute encoder on the submission, timed when DM_NVN_PASSGPU is on
+static int bcb_on(void) {
+    if (g_copy_batch < 0) { const char *e = getenv("DM_NVN_COPY_BATCH"); g_copy_batch = e ? atoi(e) : 0; if (g_copy_batch < 0) g_copy_batch = 0;
+        if (g_copy_batch) MLOG("[copy-batch] buffer copies between passes go into one compute dispatch per buffer pair when %d or more are waiting (DM_NVN_COPY_BATCH)", g_copy_batch); }
+    return g_copy_batch > 0;
+}
+static id<MTLComputePipelineState> bcb_pipeline(void) {
+    static id<MTLComputePipelineState> ps; static int failed;
+    if (!ps && !failed) { NSError *e = nil;
+        id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct Ent { uint dst; uint src; uint end; uint sel; };\n"   // word offsets; end: words of this and all earlier entries; sel: source slot | destination slot << 2
+            "kernel void bcopy(const device uint *s0 [[buffer(0)]], const device uint *s1 [[buffer(1)]], const device uint *s2 [[buffer(2)]], const device uint *s3 [[buffer(3)]],\n"
+            "                  device uint *d0 [[buffer(4)]], device uint *d1 [[buffer(5)]], device uint *d2 [[buffer(6)]], device uint *d3 [[buffer(7)]],\n"
+            "                  const device Ent *tab [[buffer(8)]], constant uint &count [[buffer(9)]], uint gid [[thread_position_in_grid]]) {\n"
+            "    if (gid >= tab[count - 1].end) return;\n"
+            "    uint lo = 0, hi = count - 1;\n"
+            "    while (lo < hi) { uint mid = (lo + hi) >> 1; if (tab[mid].end > gid) hi = mid; else lo = mid + 1; }\n"
+            "    Ent e = tab[lo]; uint k = gid - (lo ? tab[lo - 1].end : 0u), si = e.src + k, di = e.dst + k, v;\n"
+            "    switch (e.sel & 3u) { case 0u: v = s0[si]; break; case 1u: v = s1[si]; break; case 2u: v = s2[si]; break; default: v = s3[si]; break; }\n"
+            "    switch (e.sel >> 2) { case 0u: d0[di] = v; break; case 1u: d1[di] = v; break; case 2u: d2[di] = v; break; default: d3[di] = v; break; }\n"
+            "}\n" options:nil error:&e];
+        id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"bcopy"] : nil;
+        ps = fn ? [g_dev newComputePipelineStateWithFunction:fn error:&e] : nil;
+        if (!ps) { failed = 1; MLOG("[RED] copy batch: the copy kernel did not build (%s); copies go through blit encoders", e.localizedDescription.UTF8String ?: "?"); } }
+    return ps;
+}
+static void bcb_blit_one(const bcb_ent *c) {   // the old way, for a batch too small to be worth a dispatch
+    [blit_buf(c->rlo, c->rhi, c->wlo, c->whi) copyFromBuffer:c->s sourceOffset:(NSUInteger)c->so * 4 toBuffer:c->d destinationOffset:(NSUInteger)c->doff * 4 size:(NSUInteger)c->words * 4];
+}
+static void bcb_flush(void) {
+    if (!g_bcb_n || g_bcb_busy || !g_cb || !on_sub_thread()) return;
+    g_bcb_busy = 1;
+    int n = g_bcb_n; g_bcb_n = 0;
+    id<MTLComputePipelineState> ps = n >= g_copy_batch ? bcb_pipeline() : nil;
+    if (!ps) { g_bcb_stat.small += (uint64_t)n; for (int i = 0; i < n; i++) { bcb_blit_one(&g_bcb[i]); g_bcb[i].s = nil; g_bcb[i].d = nil; }
+        if (g_blit) { enc_b_end(g_blit); g_blit = nil; }   // the caller is about to begin another encoder
+        g_bcb_busy = 0; return; }
+    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }   // nothing is open in the normal case: the copies did not open a blit encoder
+    id<MTLComputeCommandEncoder> ce = pg_compute();
+    [ce setComputePipelineState:ps];
+    for (int i = 0; i < n;) {   // one dispatch takes up to four source and four destination buffers; a batch that uses more continues in the next
+        __unsafe_unretained id<MTLBuffer> sb[4] = {nil, nil, nil, nil}, db[4] = {nil, nil, nil, nil}; int ns = 0, nd = 0, j = i;
+        id<MTLBuffer> tb; size_t to = arena_alloc((size_t)(n - i) * 16, &tb); uint32_t *t = (uint32_t *)((uint8_t *)tb.contents + to), end = 0, k = 0;
+        for (; j < n; j++) { bcb_ent *c = &g_bcb[j]; int si = 0, di = 0;
+            while (si < ns && sb[si] != c->s) si++;
+            while (di < nd && db[di] != c->d) di++;
+            if (si == 4 || di == 4) break;
+            if (si == ns) sb[ns++] = c->s;
+            if (di == nd) db[nd++] = c->d;
+            end += c->words; t[4 * k] = c->doff; t[4 * k + 1] = c->so; t[4 * k + 2] = end; t[4 * k + 3] = (uint32_t)(si | di << 2); k++; }
+        uint32_t count = k;
+        for (int q = 0; q < 4; q++) { [ce setBuffer:sb[q < ns ? q : 0] offset:0 atIndex:(NSUInteger)q]; [ce setBuffer:db[q < nd ? q : 0] offset:0 atIndex:(NSUInteger)(4 + q)]; }   // every slot the kernel names is bound
+        [ce setBuffer:tb offset:to atIndex:8]; [ce setBytes:&count length:sizeof count atIndex:9];
+        [ce dispatchThreadgroups:MTLSizeMake((end + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        g_bcb_stat.dispatches++; g_bcb_stat.bytes += (uint64_t)end * 4;
+        i = j;
+    }
+    enc_c_end(ce);
+    for (int i = 0; i < n; i++) { g_bcb[i].s = nil; g_bcb[i].d = nil; }
+    g_bcb_stat.batches++; g_bcb_stat.copies += (uint64_t)n;
+    g_bcb_busy = 0;
+}
+// One ordered buffer copy of the submission: reads guest [rlo, rhi) (0, 0 when the source is the host's own memory), writes guest [wlo, whi)
+static void buf_copy(uint64_t rlo, uint64_t rhi, uint64_t wlo, uint64_t whi, id<MTLBuffer> s, NSUInteger so, id<MTLBuffer> d, NSUInteger doff, NSUInteger n) {
+    if (!bcb_on() || g_bcb_busy || ((so | doff | n) & 3) || !n || (so >> 34) || (doff >> 34) || (n >> 34)) {
+        if (bcb_on() && !g_bcb_busy) { g_bcb_stat.unaligned++; bcb_flush(); }
+        enc_b_copy_buffer(blit_buf(rlo, rhi, wlo, whi), s, so, d, doff, n); return;
+    }
+    blit_note(); if (enc_open()) g_blit_splits++; rp_end();   // as blit_raw: the copy follows the open pass
+    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }          // and whatever an open blit encoder holds
+    bcb_ent e = {s, d, rlo, rhi, wlo, whi, (uint32_t)(so >> 2), (uint32_t)(doff >> 2), (uint32_t)(n >> 2)};
+    int clash = g_bcb_n == BCB_MAX;
+    for (int i = 0; i < g_bcb_n && !clash; i++) { const bcb_ent *c = &g_bcb[i];
+        #define BCB_HIT(alo, ahi, blo, bhi) ((ahi) > (alo) && (bhi) > (blo) && (alo) < (bhi) && (blo) < (ahi))
+        uint64_t es = (uint64_t)e.so * 4, ed = (uint64_t)e.doff * 4, en = (uint64_t)e.words * 4, cs = (uint64_t)c->so * 4, cd = (uint64_t)c->doff * 4, cn = (uint64_t)c->words * 4;
+        clash = BCB_HIT(e.wlo, e.whi, c->wlo, c->whi) || BCB_HIT(e.rlo, e.rhi, c->wlo, c->whi) || BCB_HIT(e.wlo, e.whi, c->rlo, c->rhi) ||
+                (e.d == c->d && BCB_HIT(ed, ed + en, cd, cd + cn)) || (e.s == c->d && BCB_HIT(es, es + en, cd, cd + cn)) || (e.d == c->s && BCB_HIT(ed, ed + en, cs, cs + cn));
+        #undef BCB_HIT
+    }
+    if (clash) { g_bcb_stat.conflicts++; bcb_flush(); }
+    g_bcb[g_bcb_n++] = e;
+}
+
 // As in seedds/nxnative 9164462, retain both buffers and emit the real
 // copies at the first dependency or pass boundary, in guest order.
 typedef struct {
     uint64_t src, dst, size, so, doff;
     id<MTLBuffer> from, to;
 } bf_upload;
-static bf_upload bf_queue[32];
+static bf_upload bf_queue[BF_QUEUE_MAX];
 static unsigned bf_pending;
 static uint64_t bf_generation, bf_index, bf_reg;
 static int bf_joined, bf_carried;
@@ -1324,18 +1475,18 @@ static struct {
 } bf_counts;
 // Bit i belongs to queue slot i until the first indexed draw validates
 // the complete batch or the ordinary copy path drains it.
-static uint32_t bf_unresolved;
+static uint64_t bf_unresolved;
+_Static_assert(BF_QUEUE_MAX <= sizeof(bf_unresolved)*8, "one unresolved bit per upload");
 static unsigned bf_fallbacks[BF_reason_count];
 static const p_draw_idx *bf_watch;
 static void bf_flush(void) {
     unsigned count = bf_pending;
-    bf_counts.late_flushed += __builtin_popcount(bf_unresolved);
+    bf_counts.late_flushed += __builtin_popcountll(bf_unresolved);
     bf_unresolved = 0;
     bf_pending = 0;
     for (unsigned i = 0; i < count; ++i) {
         bf_upload *c = &bf_queue[i];
-        enc_b_copy_buffer(blit_buf(c->src, c->src+c->size, c->dst, c->dst+c->size),
-                          c->from, c->so, c->to, c->doff, c->size);
+        buf_copy(c->src, c->src+c->size, c->dst, c->dst+c->size, c->from, c->so, c->to, c->doff, c->size);
         *c = (bf_upload){0};
     }
 }
@@ -1344,7 +1495,7 @@ void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n) {
     void *sb, *db; uint64_t so, dof;
     if (!mtl_addr(src, n, &sb, &so) || !mtl_addr(dst, n, &db, &dof))
         MDIE("缓冲拷贝地址不在任何内存池内 src=%#llx dst=%#llx n=%#llx", (unsigned long long)src, (unsigned long long)dst, (unsigned long long)n);
-    enc_b_copy_buffer(blit_buf(src, src + n, dst, dst + n), (__bridge id<MTLBuffer>)sb, so, (__bridge id<MTLBuffer>)db, dof, n);
+    buf_copy(src, src + n, dst, dst + n, (__bridge id<MTLBuffer>)sb, so, (__bridge id<MTLBuffer>)db, dof, n);
 }
 
 // Inline uniform update (UpdateUniformBuffer): the data is copied into the host's own shared ring at encode time, then copied in order to the destination.
@@ -1394,7 +1545,7 @@ static void ubd_flush(void) {
             if (covered) { bf_counts.coalesced++; continue; }
         }
         if (!mtl_addr(e->lo, e->hi - e->lo, &db, &dof)) continue;
-        enc_b_copy_buffer(blit_buf(0, 0, e->lo, e->hi), e->buf, e->off, (__bridge id<MTLBuffer>)db, dof, e->hi - e->lo); }
+        buf_copy(0, 0, e->lo, e->hi, e->buf, e->off, (__bridge id<MTLBuffer>)db, dof, e->hi - e->lo); }
 }
 // The bytes [lo, lo+n) as the deferred updates leave them (ubd_covers holds): for bindless handles read from uniform memory (ubo_handle)
 static void ubd_read(uint64_t lo, size_t n, void *out) {
@@ -1417,7 +1568,7 @@ void mtl_sub_update(const void *data, uint64_t dst, uint64_t n) {
     }
     memcpy((uint8_t *)g_ubs_buf.contents + g_ubs_off, data, n);
     if (defer) { g_ubd[g_nubd++] = (ubd_ent){dst, dst + n, legacy_buffer_gpu(g_ubs_buf) + g_ubs_off, g_ubs_off, g_ubs_buf}; g_ubd_deferred++; args_dirty_all(); }   // see ubd_shadow
-    else enc_b_copy_buffer(blit_buf(0, 0, dst, dst + n), g_ubs_buf, g_ubs_off, (__bridge id<MTLBuffer>)db, dof, n);
+    else buf_copy(0, 0, dst, dst + n, g_ubs_buf, g_ubs_off, (__bridge id<MTLBuffer>)db, dof, n);
     g_ubs_off += need;
 }
 
@@ -1471,6 +1622,11 @@ static _Atomic uint64_t g_cur_frame;
 // Table output: $DM_ROOT/run/ruler/ub_table.py; real-device script: $DM_ROOT/run/ruler/ub_alt.sh.
 static int g_ub_n = -1, g_ub_N = 180; static _Atomic int g_ub_cur = -1; static char g_ub_name[16][16], g_ub_keys[16][16][48]; static int g_ub_nk[16];
 static _Atomic int g_ubp_on, g_ubp_c[4]; static _Atomic uint64_t g_ubp_sum_us;
+static _Atomic uint64_t g_ubp_gpu_us; static _Atomic int g_ubp_gpu_n;
+void mtl_ub_gpu(double ms) {   // GPU time of a finished frame; hle_nvn.c reads it 8 frames late, which falls inside the next phase's discarded lead-in
+    if (!atomic_load(&g_ubp_on) || ms < 0) return;
+    atomic_fetch_add(&g_ubp_gpu_us, (uint64_t)(ms * 1000)); atomic_fetch_add(&g_ubp_gpu_n, 1);
+}
 void mtl_ub_present(double iv) {   // Called once per frame by the present thread: actual present interval in ms (−1 = dropped, 0 = no reading)
     if (!atomic_load(&g_ubp_on) || iv == 0) return;
     if (iv < 0) { atomic_fetch_add(&g_ubp_c[3], 1); return; }
@@ -1479,8 +1635,10 @@ void mtl_ub_present(double iv) {   // Called once per frame by the present threa
 // Registered runtime switches: name → address. Main-program symbols of an iOS release build are not in the dynamic symbol table and dlsym cannot find them (in the first real-device round all four categories were 「找不到全局变量」(global variable not found) and the whole round was wasted),
 // so a switch to be measured on a real device must have a line added here; on Mac / in unit tests unregistered ones are still looked up by symbol name.
 static int *ub_var(const char *nm) {
-    extern int g_bloom_q, g_dm_present_link;
-    static const struct { const char *n; int *p; } t[] = { {"g_bloom_q", &g_bloom_q}, {"g_dm_present_link", &g_dm_present_link}, {"g_frz_on", &g_frz_on} };
+    extern int g_bloom_q, g_dm_present_link, g_dm_present_ordered, g_dm_present_mindur;
+    static const struct { const char *n; int *p; } t[] = { {"g_bloom_q", &g_bloom_q}, {"g_dm_present_link", &g_dm_present_link}, {"g_frz_on", &g_frz_on},
+        {"g_dm_present_ordered", &g_dm_present_ordered}, {"g_dm_present_mindur", &g_dm_present_mindur}, {"g_copy_batch", &g_copy_batch}, {"g_pass_fence", &g_pass_fence},
+        {"bf_store_unwritten", &bf_store_unwritten}, {"bf_inpass_clear", &bf_inpass_clear}, {"bf_pass_reuse", &bf_pass_reuse}, {"bf_wide_queue", &bf_wide_queue} };
     for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) if (!strcmp(nm, t[i].n)) return t[i].p;
     return dlsym(RTLD_DEFAULT, nm);
 }
@@ -1493,11 +1651,14 @@ static void ub_frame(uint64_t f) {
         if (g_ub_n) MLOG("DM_NVN_UB：%d 类，每相 %d 帧（同进程交替测量；丢绘制的相画面不对）", g_ub_n, g_ub_N); }
     if (!g_ub_n) return;
     uint64_t ph = f / (uint64_t)g_ub_N, r = f % (uint64_t)g_ub_N;
-    if (r == 45) { for (int i = 0; i < 4; i++) atomic_store(&g_ubp_c[i], 0); atomic_store(&g_ubp_sum_us, 0); atomic_store(&g_ubp_on, 1); }
+    if (r == 45) { for (int i = 0; i < 4; i++) atomic_store(&g_ubp_c[i], 0); atomic_store(&g_ubp_sum_us, 0); atomic_store(&g_ubp_gpu_us, 0); atomic_store(&g_ubp_gpu_n, 0); atomic_store(&g_ubp_on, 1); }
     if (r != 0) return;
     if (f && atomic_load(&g_ubp_on)) { atomic_store(&g_ubp_on, 0); uint64_t pp = ph - 1; int pc = (pp & 1) ? (int)((pp / 2) % (uint64_t)g_ub_n) : -1;
         int c0 = atomic_load(&g_ubp_c[0]), c1 = atomic_load(&g_ubp_c[1]), c2 = atomic_load(&g_ubp_c[2]), c3 = atomic_load(&g_ubp_c[3]), n_ = c0 + c1 + c2;
-        MLOG("UB 上屏 %llu %s 帧 %d 均 %.3f ms 2拍 %d 3拍 %d 4拍以上 %d 丢弃 %d", (unsigned long long)pp, pc < 0 ? "base" : g_ub_name[pc], n_, n_ ? atomic_load(&g_ubp_sum_us) / 1000.0 / n_ : 0.0, c0, c1, c2, c3); }
+        MLOG("UB 上屏 %llu %s 帧 %d 均 %.3f ms 2拍 %d 3拍 %d 4拍以上 %d 丢弃 %d", (unsigned long long)pp, pc < 0 ? "base" : g_ub_name[pc], n_, n_ ? atomic_load(&g_ubp_sum_us) / 1000.0 / n_ : 0.0, c0, c1, c2, c3);
+        int gn = atomic_load(&g_ubp_gpu_n);
+        MLOG("[ub] phase=%llu name=%s frames=%d presentMs=%.3f onTime=%d late=%d dropped=%d gpuMs=%.3f gpuFrames=%d", (unsigned long long)pp, pc < 0 ? "base" : g_ub_name[pc],
+             n_, n_ ? atomic_load(&g_ubp_sum_us) / 1000.0 / n_ : 0.0, c0, c1 + c2, c3, gn ? atomic_load(&g_ubp_gpu_us) / 1000.0 / gn : 0.0, gn); }
     int nc = (ph & 1) ? (int)((ph / 2) % (uint64_t)g_ub_n) : -1;
     static int *sp[16]; static int sv[16], ns;   // Variables set by the previous phase: restore first
     for (int i = 0; i < ns; i++) *sp[i] = sv[i]; ns = 0;
@@ -1551,8 +1712,10 @@ static const char *cctx_snap(void);   // What is in this submission (printed int
 uint64_t mtl_sub_commit(void) {
     defer_fallback();   // Deferred merged pass: at the end of the submission there are still P draws not replayed (the normal path never gets here)
     rp_flush();
+    bcb_flush();
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     up_flush();
+    bcb_flush();
     uint64_t fence = defer_submission_prepare_commit();
     if (g_vis_ring_i >= 0) g_vis_ring[g_vis_ring_i].fence = fence;
     // CPU-visible effects after completion: copy the op table into the callback
@@ -1591,6 +1754,9 @@ uint64_t mtl_sub_commit(void) {
     void arena_commit(uint64_t fence); arena_commit(fence);
     res_commit();
     [g_cb encodeSignalEvent:g_ev value:fence];
+    { void pg_commit_ext(id<MTLCommandBuffer> cb); int mtl_pg_active(void); void mtl_pg_event(char, uint64_t, uint64_t, double, double, double, double, double);
+      pg_commit_ext(g_cb);   // DM_NVN_PASSGPU: resolve this submission's pass samples when it completes (the early parts of a split submit share its sample buffer)
+      if (mtl_pg_active()) { double tc = CACurrentMediaTime(); [g_cb addCompletedHandler:^(id<MTLCommandBuffer> cb) { mtl_pg_event('G', gpu_f, fence, tc, cb.GPUStartTime, cb.GPUEndTime, 0, 0); }]; } }
     [g_cb commit];
     // Registration threads can now linearize after a real queue commit. Keep
     // active=true until this point so a concurrently retired replay view is
@@ -3048,9 +3214,6 @@ static pg_pass *pg_new(int kind, int nslot) {
     return p;
 }
 static void pg_render(MTLRenderPassDescriptor *pd, NSUInteger nc) {
-    (void)pd; (void)nc;
-    return;
-#if 0
     pg_pass *p = pg_new(0, 4); if (!p) return;
     MTLRenderPassSampleBufferAttachmentDescriptor *a = pd.sampleBufferAttachments[0];
     a.sampleBuffer = g_pg_buf[g_pg_b];
@@ -3064,7 +3227,6 @@ static void pg_render(MTLRenderPassDescriptor *pd, NSUInteger nc) {
     NSUInteger pw, ph; pass_dims(pd, nc, &pw, &ph);
     p->w = (int)pw; p->h = (int)ph; p->cfmt0 = t0 && t0 != dt ? (uint32_t)t0.pixelFormat : 0;
     g_pg_open = g_pg_np - 1;
-#endif
 }
 static id<MTLComputeCommandEncoder> pg_compute(void) {
     pg_pass *p = pg_new(1, 2);
@@ -3078,8 +3240,30 @@ static id<MTLComputeCommandEncoder> pg_compute(void) {
     return enc_c_begin(cd);
 }
 static void pg_end_render(void) { if (g_pg_open >= 0) { g_pg_pass[g_pg_open].draws += (int)g_stat_draw; g_pg_open = -1; } }
+// The same file also takes the frame-delivery timeline, as rows whose second field is a letter (a pass row has a number there):
+//   frame  G fence   commit gpu_start gpu_end            a committed main command buffer (S: the early part of a split submit)
+//   ticket P frame   enqueue drawable commit gpu_start gpu_end   a present: handed over by the game, drawable taken, blit committed, blit on the GPU
+//   ticket D 0       presented                           when that present reached the screen (-1: never shown)
+//   frame  A 0       enter exit                          nvnWindowAcquireTexture, with its waits for earlier presents
+//   0      T 0       cpu gpu                             the two clocks sampled together, for the pass rows' t0 / t1
+// Times are seconds on the CACurrentMediaTime base, which is what Metal reports GPU start and end in.
+#include <mach/mach_time.h>
+int mtl_pg_active(void) { return g_pg > 0 && g_pg_f != NULL; }
+void mtl_pg_event(char kind, uint64_t id, uint64_t id2, double a, double b, double c, double d, double e) {
+    if (!mtl_pg_active()) return;
+    pthread_mutex_lock(&g_pg_mu);
+    fprintf(g_pg_f, "%llu\t%c\t%llu\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\n", (unsigned long long)id, kind, (unsigned long long)id2, a, b, c, d, e);
+    pthread_mutex_unlock(&g_pg_mu);
+}
+static void pg_clock_pair(void) {
+    if (!mtl_pg_active()) return;
+    if (@available(iOS 14.0, macOS 10.15, *)) { MTLTimestamp cpu = 0, gpu = 0; [g_dev sampleTimestamps:&cpu gpuTimestamp:&gpu];
+        static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
+        mtl_pg_event('T', 0, 0, (double)cpu * tb.numer / tb.denom / 1e9, (double)gpu / 1e9, 0, 0, 0); }
+}
 static void pg_commit(id<MTLCommandBuffer> cb) {   // Hand this submission's pass table to the completion callback for resolving
-    if (!g_pg || !g_pg_np) return;
+    if (g_pg <= 0 || !g_pg_np) return;
+    { static uint64_t paired; uint64_t f = atomic_load(&g_cur_frame); if (!paired || f >= paired + 300) { paired = f ? f : 1; pg_clock_pair(); } }
     int n = g_pg_np; pg_pass *ps = malloc(n * sizeof *ps); memcpy(ps, g_pg_pass, n * sizeof *ps);
     id<MTLCounterSampleBuffer> buf = g_pg_buf[g_pg_b]; uint32_t used = g_pg_used;
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
@@ -3241,7 +3425,26 @@ static void pixel_history_begin(MTLRenderPassDescriptor *pd, NSUInteger nc);
 static void pixel_history_store(void);
 static void pixel_history_end(void);
 static void pixel_history_draw(const char *vs, const char *fs);
-static void rp_end(void) { if (g_enc) { AP_B;
+// A cropped window pass (bf_window_pass) may only see scissors inside the crop: Metal rejects a rectangle beyond the
+// pass's render area, and the device has no validation layer to say so. mtl_exec ends the pass before an OP_SCISSOR
+// that leaves the crop; this covers every other way the scissor state can change (a replay path restoring it).
+static void bf_window_guard(void) {
+    if (!bf_window_pass || !g_enc) return;
+    if (R.has_sc && R.sc.x >= 0 && R.sc.y >= 0 && R.sc.w > 0 && R.sc.h > 0 &&
+        (int64_t)R.sc.x + R.sc.w <= 1280 && (int64_t)R.sc.y + R.sc.h <= 720) return;
+    if (bf_trace_uploads) bf_pass_stats.window_splits++;
+    rp_end();
+}
+static void bf_end_note(int line) {
+    PD("w %llu end@%s%d", g_stat_pass, line < 0 ? "u" : "L", line < 0 ? -line : line);
+    if (!bf_trace_uploads) return;
+    for (int i = 0; i < BF_END_SITES; i++) {
+        if (bf_end_sites[i].line == line) { bf_end_sites[i].n++; return; }
+        if (!bf_end_sites[i].line) { bf_end_sites[i].line = line; bf_end_sites[i].n = 1; return; }
+    }
+    bf_end_other++;
+}
+static void rp_end_(int line) { if (g_enc) { AP_B; bf_end_note(line);
     ghost_flush();
     if (enc_label_on()) { static uint64_t lf = ~0ull, base; uint64_t f = atomic_load(&g_cur_frame); if (f != lf) { lf = f; base = g_stat_pass - 1; }   // Intra-frame serial: the same pass has the same name every frame, so the table can aggregate by name
         [(id)g_enc setLabel:[NSString stringWithFormat:@"p%02llu %dx%d %s d%d", (unsigned long long)(g_stat_pass - base), g_el_w, g_el_h, g_el_key[0] ? g_el_key : "-", g_el_draws]]; }
@@ -3249,6 +3452,7 @@ static void rp_end(void) { if (g_enc) { AP_B;
     int ranged=g_rt_range_active && !g_rt_range_pending;
 #endif
     sd_finish(); pixel_history_store(); enc_r_end_pass(g_enc); g_enc = nil; zero_image_sync_end(); za_atomic_sync_end(); za_diag_pass_end(); pixel_history_end(); zskip_commit_clears(); g_rt_merged = 0; g_rt_range_active = g_rt_range_pending = 0; pg_end_render(); ts_after(); ms_after(); if (g_lp.count) lp_finish(); fz_end();
+    bf_window_pass = 0;
     bf_joined = 0;
     if (bf_carried) { bf_counts.bar_flushed++; bf_carried = 0; }
     if (bf_pending) bf_flush();
@@ -3607,6 +3811,23 @@ static id<MTLRenderCommandEncoder> rp_begin_ex_(int clear_only) {
         g_pass.dfmt = g_pass.hd ? (uint32_t)dt.pixelFormat : 0; g_pass.sfmt = stt ? (uint32_t)stt.pixelFormat : 0;
         if (dt || stt) g_pass.samples = (uint32_t)(dt ? dt : stt).sampleCount;
         pass_dims(pd, (NSUInteger)physical_colors, &g_pass.tw, &g_pass.th);
+        // The handheld window is a 720p crop of a 1080p swapchain. Limit
+        // rasterization only on load passes. Keep the true attachment and
+        // viewport dimensions, and reopen before a wider scissor below.
+        bf_window_pass = 0;
+        if (bf_pass_reuse && !clear_only && !g_enc_dual && !tbdr_on() &&
+            !g_slice_replaying && !g_ui_rect_fn && R.rt.n == 1 && R.rt.color[0] &&
+            g_pass.tw == 1920 && g_pass.th == 1080 && g_pass.samples == 1 &&
+            R.has_sc && !R.sc.x && !R.sc.y && R.sc.w == 1280 && R.sc.h == 720 &&
+            xv_present(R.rt.color[0]->serial) && pd.colorAttachments[0].texture &&
+            pd.colorAttachments[0].loadAction == MTLLoadActionLoad &&
+            (!dt || pd.depthAttachment.loadAction == MTLLoadActionLoad) &&
+            (!stt || pd.stencilAttachment.loadAction == MTLLoadActionLoad)) {
+            pd.renderTargetWidth = 1280;
+            pd.renderTargetHeight = 720;
+            bf_window_pass = 1;
+            if (bf_trace_uploads) bf_pass_stats.window_passes++;
+        }
         bf_half_pass = 0;
         if (bf_half_scene && g_pass.tw == 640 && g_pass.th == 360 && R.rt.n &&
             bf_scaled(R.rt.color[0],pd.colorAttachments[0].texture)) {
@@ -4591,7 +4812,9 @@ static void udc_note_draw(NvProg *pr) {
         if (R.rt.depth) gpu_tex_mark(R.rt.depth->serial);
     }
     gpu_tex_mark_program_images(pr);
-    if (!tbdr_on()) {   // without the TBDR set only the duplicate-slot report below is live (the zero-source skip and the unwritten-attachment store are part of the set): skip the per-draw scans
+    // The Broforce fast path keeps the scans below too: DM_BROFORCE_STORE_UNWRITTEN (sd_finish) reads the wrote flags, and
+    // DM_NVN_UB may turn it on in the middle of a run, so the flags must already be right for the pass that is open then.
+    if (!tbdr_on() && !bf_fast()) {   // without the TBDR set only the duplicate-slot report below is live (the zero-source skip and the unwritten-attachment store are part of the set): skip the per-draw scans
         uint32_t cm = pr && pr->sh[1] ? pr->sh[1]->rf.color_mask : 0;
         if (R.has_rt && cm >> 1) for (int i = 1; i < R.rt.n && i < 8; i++)
             if ((cm >> i & 1) && ((S.chmask.mask >> (4 * i)) & 0xf) && rt_dup_slot(&R.rt, i))
@@ -6343,9 +6566,18 @@ static void sd_need(sd_att *t, int why) { if (!t->state) { t->state = 1; t->why 
 static int sdx_decide(uint8_t st[9]);   // Store lookahead decision (for the index see mtl_sub_index)
 static void sd_finish(void) {
     if (!g_nsd) return;
-    if (!tbdr_on()) {   // All optimizations off: always write back
+    if (!tbdr_on()) {   // The tile optimizations are off: write back, except for the Broforce fast path's one rule
         for (int i = 0; i < g_nsd; i++) { sd_att *t = &g_sd[i];
-            if (t->depth == 1) [g_enc setDepthStoreAction:MTLStoreActionStore]; else if (t->depth == 2) [g_enc setStencilStoreAction:MTLStoreActionStore]; else [g_enc setColorStoreAction:MTLStoreActionStore atIndex:(NSUInteger)t->idx]; }
+            // DM_BROFORCE_STORE_UNWRITTEN: an attachment this pass loaded and that none of its draws or clears wrote (the
+            // wrote flags, kept by draw() and clr_note() whatever the mode) still equals its copy in memory, so writing
+            // the tile back changes nothing. The same rule as udc_dead below, without the rest of the tile mode.
+            int same = bf_store_unwritten && t->load && !t->wrote;
+            MTLStoreAction sa = same ? MTLStoreActionDontCare : MTLStoreActionStore;
+            if (t->depth == 1) [g_enc setDepthStoreAction:sa]; else if (t->depth == 2) [g_enc setStencilStoreAction:sa]; else [g_enc setColorStoreAction:sa atIndex:(NSUInteger)t->idx];
+            if (same) { g_bw_store -= t->bytes; g_udc_saved_bytes += t->bytes;
+                if (bf_trace_uploads) { bf_pass_stats.stores_skipped++; bf_pass_stats.store_bytes_skipped += t->bytes; } }
+            if (bf_store_unwritten) PD("U %llu %s ser=%llu store=%s load=%d wrote=%d why=%d", g_stat_pass, t->depth == 1 ? "d" : t->depth == 2 ? "s" : "c",
+                                       (unsigned long long)t->ser, same ? "skipped" : "kept", t->load, t->wrote, t->wwhy); }
         g_nsd = 0; return; }
     uint8_t nst[9];
     if (sdx_decide(nst)) { for (int i = 0; i < g_nsd; i++) if (nst[i] == 2) g_sd[i].state = 2; else sd_need(&g_sd[i], nst[i] >> 2); }
@@ -7518,7 +7750,6 @@ static int bloomq_capture(void) {
 // the cell background uses a common texture (many rectangles in this pass use it), while each item has its own icon texture -- take the draw with the texture "used the fewest times in this pass". The recognized rectangle is reported back to the front end (used to cover the original shelf position with a dark color).
 // Vertical position and height of the UI rectangle in the real picture (both as a fraction of the picture height: y = 0 touches the top, h = 1 is the whole picture); registered by the front end and read fresh on every draw (changes when switching between docked / handheld mode).
 // The game draws the UI into the upper h portion of the UI texture (the viewport is the whole texture, and the projection matrix carries the scaling).
-static void (*g_ui_rect_fn)(double *y, double *h);
 void mtl_set_ui_rect_fn(void (*fn)(double *y, double *h)) { g_ui_rect_fn = fn; }
 static double ui_hfrac(void) { double y = 0, h = 1; if (g_ui_rect_fn) g_ui_rect_fn(&y, &h); return h > 0 && h < 1 ? h : 1; }
 static _Atomic int g_ghost_on; static _Atomic uint64_t g_ghost_pt, g_ghost_at, g_ghost_found, g_ghost_grid;
@@ -8331,6 +8562,7 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
     }
     if (dual_draw && g_fz.active) rp_end();
     if (g_enc && g_enc_dual != dual_draw) rp_end();
+    bf_window_guard();
     // Clears on the other logical targets still run before the single-target draw.
     if (dual_draw && !g_enc) {
         int pending = 0; for (int i = 1; i < R.rt.n && i < 8; i++) pending |= R.clear_c[i];
@@ -9397,8 +9629,11 @@ static void sub_cut(void) {
     if (n <= 0 || !g_cb || g_enc) return;
     if (g_cut_sub != g_sub_serial) { g_cut_sub = g_sub_serial; g_cut_draw0 = g_stat_draw; }   // count from the start of each submission
     if (g_stat_draw - g_cut_draw0 < (uint64_t)n || g_hoist_n || g_defer_nact || g_defer_pend || g_fz.active || g_rt_merged) return;
+    bcb_flush();
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     up_flush();
+    bcb_flush();
+    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     uint64_t f = atomic_load(&g_cur_frame); gpu_tag_begin(f);
     NSArray<NvDeferredRelease *> *cut_retire = defer_take_cut_batch();
 
@@ -9410,6 +9645,8 @@ static void sub_cut(void) {
         res_commit();
     }];
     res_commit();
+    { int mtl_pg_active(void); void mtl_pg_event(char, uint64_t, uint64_t, double, double, double, double, double);
+      if (mtl_pg_active()) { double tc = CACurrentMediaTime(); [g_cb addCompletedHandler:^(id<MTLCommandBuffer> cb) { mtl_pg_event('S', f, 0, tc, cb.GPUStartTime, cb.GPUEndTime, 0, 0); }]; } }
     [g_cb commit];
     atomic_fetch_add_explicit(&g_cut_committed_diag, 1, memory_order_relaxed);
     g_cb = replay_cb();
@@ -9572,6 +9809,14 @@ void mtl_exec(const uint8_t *p) {
         if (g_allocprof) { static uint64_t last; static int prev = -1; uint64_t now = g_dev.currentAllocatedSize; if (prev >= 0 && prev < 64 && now > last) g_ap_bytes[prev] += now - last; last = now; prev = h.op; }
         if (g_hoist_n && hoist_take(p)) { if (g_fz.active && p == g_fz.rt2_op) { g_fz.phase = 2; g_rt_merged = 0; PD("F %llu 合并通道进入后一个通道的绘制", g_stat_pass); } p += h.size; continue; }   // A pure-clear render pass already executed early / the start of a later pass already merged in   // Entering the later pass: the same-target continuation of the earlier pass ends here; the later pass reading the earlier pass's attachment is proven to be same-pixel by fz_p2_draw, and is no longer split by the continuation rule
         const void *a = p + 8;
+        if (bf_window_pass && g_enc && h.op == OP_SCISSOR) {
+            const p_scissor *sc = a;
+            if (sc->x < 0 || sc->y < 0 || sc->w <= 0 || sc->h <= 0 ||
+                (int64_t)sc->x + sc->w > 1280 || (int64_t)sc->y + sc->h > 720) {
+                if (bf_trace_uploads) bf_pass_stats.window_splits++;
+                rp_end();
+            }
+        }
         if (bf_blit_hold) bf_before_command(h.op,a,h.size);
         if (bf_pending || bf_joined) bf_boundary(h.op,a,h.size);
         switch (h.op) {
@@ -9646,6 +9891,7 @@ void mtl_exec(const uint8_t *p) {
             case OP_CLEAR_COLOR: {
                 const p_clear_color *c = a;
                 if (g_rc_skip) { PD("c %llu color clear skipped by conditional rendering slot%d", g_stat_pass, c->index); break; }
+                bf_window_guard();
                 // A scissored clear to 0 outside a pass with all channels (SMBW clears pyramid levels as sub-rectangles of 480×272 and other targets): copy from the zero buffer into the scissor rectangle in the replay stream
                 if (!g_enc && c->mask == 0xf && !c->rgba[0] && !c->rgba[1] && !c->rgba[2] && !c->rgba[3] && R.has_sc && c->index >= 0 && c->index < R.rt.n && R.rt.color[c->index]
                     && !scissor_full(R.rt.color[c->index], &R.rt.cview[c->index], R.rt.has_cview[c->index]) && clear_rect_zero(c->index)) break;
@@ -9660,11 +9906,21 @@ void mtl_exec(const uint8_t *p) {
             case OP_CLEAR_DS: {
                 const p_clear_ds *c = a;
                 if (g_rc_skip) { PD("c %llu depth-stencil clear skipped by conditional rendering", g_stat_pass); break; }
+                bf_window_guard();
                 if (g_rt_merged) rp_end();
                 // Depth / stencil clear in the middle of a pass: end the current pass and attach the clear to the start of the next one (color attachments load as usual, as a continued pass does above when a clear arrives). It used to be skipped, and later draws depth-tested against stale depth.
                 // A partial clear cannot be represented by a Metal load action, so keep the pass open and draw it through clear_ds_tri.
                 if (g_enc) {
                     if (R.rt.depth && !scissor_full(R.rt.depth, &R.rt.dview, R.rt.has_dview)) { clear_ds_tri(c); break; }
+                    // DM_BROFORCE_INPASS_CLEAR: draw a full clear the same way instead of closing the pass, which writes the
+                    // colour target back and reads it in again only to reset depth. The triangle uses its own pipeline and
+                    // buffer, so uploads waiting in the fast path's queue are not involved. Only in a plain single-target
+                    // pass that holds every plane the clear names; anything else keeps the pass boundary.
+                    if (bf_inpass_clear && bf_can_join() && R.rt.depth && (!c->depth_mask || g_pass.hd) &&
+                        (!((unsigned)c->stencil_mask & 0xff) || g_pass.hs)) {
+                        if (bf_trace_uploads) bf_pass_stats.inpass_clears++;
+                        clear_ds_tri(c); break;
+                    }
                     { static int once; if (!once++) MLOG("通道中途的深度模板清除：结束本通道，清除挂到下一个通道开头（首例 通道 %llu）", g_stat_pass); }
                     rp_end();
                 }
@@ -10039,8 +10295,12 @@ static void present_pipeline(MTLPixelFormat format) {
             "#include <metal_stdlib>\nusing namespace metal;\n"
             "struct V { float4 p [[position]]; float2 uv; };\n"
             "vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); o.uv = uv; return o; }\n"
-            "struct Crop { float4 rect; float4 edge; };\n"
-            "fragment float4 fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) { return t.sample(s, clamp(in.uv * c.rect.zw + c.rect.xy, c.edge.xy, c.edge.zw)); }\n";
+            "struct Crop { float4 rect; float4 edge; float4 sharp; };\n"   // sharp: source texture size in texels, output pixels per source texel (0: plain bilinear)
+            "fragment float4 fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {\n"
+            "    float2 uv = in.uv * c.rect.zw + c.rect.xy;\n"
+            "    if (c.sharp.z > 0.0) { float2 tx = uv * c.sharp.xy, d = fract(tx) - 0.5, r = 0.5 - 0.5 / c.sharp.zw;\n"   // sharp bilinear: a texel keeps a flat centre and blends with its neighbour over one output pixel
+            "        uv = (floor(tx) + (d - clamp(d, -r, r)) * c.sharp.zw + 0.5) / c.sharp.xy; }\n"
+            "    return t.sample(s, clamp(uv, c.edge.xy, c.edge.zw)); }\n";
         NSError *e = nil;
         id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(src_msl) options:nil error:&e];
         if (!lib) MDIE("出图着色器编译失败 %s", e.localizedDescription.UTF8String);
@@ -10100,14 +10360,15 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
     id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
     [en setViewport:vp];
     [en setRenderPipelineState:g_blit_pso]; [en setFragmentTexture:present_raw_src(src) atIndex:0]; [en setFragmentSamplerState:g_blit_samp atIndex:0];
-    float uv[8] = {(float)cx / src.width, (float)cy / src.height, (float)cw / src.width, (float)ch / src.height,
-                   (cx + 0.5f) / src.width, (cy + 0.5f) / src.height, (cx + cw - 0.5f) / src.width, (cy + ch - 0.5f) / src.height};
+    float uv[12] = {(float)cx / src.width, (float)cy / src.height, (float)cw / src.width, (float)ch / src.height,
+                    (cx + 0.5f) / src.width, (cy + 0.5f) / src.height, (cx + cw - 0.5f) / src.width, (cy + ch - 0.5f) / src.height, 0, 0, 0, 0};   // the last four: plain bilinear (see present_encode_m4)
     if (atomic_load_explicit(&g_origin_ll, memory_order_relaxed)) { uv[1] += uv[3]; uv[3] = -uv[3]; }   // lower-left origin: the window image is stored bottom-up
     [en setFragmentBytes:uv length:sizeof uv atIndex:0];
     [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [en endEncoding];
     return 1;
 }
+__attribute__((weak)) void front_picture_shape(int w, int h) { (void)w; (void)h; }   // front_mac.m, front_ios.m; the graphics unit tests have none
 static int present_encode_m4(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, const int crop[4], int uv_i) {
     NSUInteger cx = 0, cy = 0, cw = src.width, ch = src.height;
     if (crop && (crop[2] || crop[3])) {
@@ -10117,6 +10378,9 @@ static int present_encode_m4(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTL
         }
         cx = crop[0]; cy = crop[1]; cw = crop[2]; ch = crop[3];
     }
+    // The picture's shape for the front end's layout (front.h front_picture_shape), as the newer renderer reports it: when its width / height changes by more than 0.1 %
+    { static double last; double a = (double)cw / ch;
+      if (fabs(a - last) > last * 0.001) { last = a; MLOG("present: picture shape %lux%lu (%.3f:1) for the front end's layout", (unsigned long)cw, (unsigned long)ch, a); front_picture_shape((int)cw, (int)ch); } }
     present_pipeline(dst.pixelFormat);
     double dw = dst.width, dh = dst.height, s = fmin(dw / cw, dh / ch);
     MTLViewport vp = {floor((dw - cw * s) / 2), floor((dh - ch * s) / 2), round(cw * s), round(ch * s), 0, 1};
@@ -10148,6 +10412,12 @@ static int present_encode_m4(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTL
     uv[0] = (float)cx / src.width; uv[1] = (float)cy / src.height; uv[2] = (float)cw / src.width; uv[3] = (float)ch / src.height;
     uv[4] = (cx + 0.5f) / src.width; uv[5] = (cy + 0.5f) / src.height; uv[6] = (cx + cw - 0.5f) / src.width; uv[7] = (cy + ch - 0.5f) / src.height;
     if (atomic_load_explicit(&g_origin_ll, memory_order_relaxed)) { uv[1] += uv[3]; uv[3] = -uv[3]; }   // lower-left origin: the window image is stored bottom-up
+    // DM_PRESENT_FILTER=sharp: enlarging by a factor that is not a whole number, plain bilinear spreads every texel edge over up to a texel (a 1280x720 picture on a 2160 pixel
+    // wide screen is enlarged 1.69 times and looks soft). Sharp bilinear keeps each texel flat and blends only across one output pixel at its edges: pixel art stays crisp and
+    // scrolls without the uneven texel widths nearest sampling gives. Only when the picture is enlarged; default linear.
+    { static int sharp = -1; if (sharp < 0) { const char *e = getenv("DM_PRESENT_FILTER"); sharp = e && !strcmp(e, "sharp"); if (sharp) MLOG("present: sharp bilinear when the picture is enlarged (DM_PRESENT_FILTER=sharp)"); }
+      double sx = vp.width / cw, sy = vp.height / ch; int on = sharp && sx > 1.01 && sy > 1.01;
+      uv[8] = on ? (float)src.width : 0; uv[9] = on ? (float)src.height : 0; uv[10] = on ? (float)sx : 0; uv[11] = on ? (float)sy : 0; }
     [en setFragmentBuffer:g_present_uv[uv_i] offset:0 atIndex:0];
     [en setViewport:vp]; [en setRenderPipelineState:g_blit_pso];
     [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -10219,6 +10489,7 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
     uint64_t dt0 = now_ns();
     id<CAMetalDrawable> dr = supplied ? supplied : [layer nextDrawable];
     if (!supplied) g_drawable_ns += now_ns() - dt0;
+    double pg_dr = CACurrentMediaTime();
     if (!dr) return 0;
     int alloc_i = (int)(ticket % 3);
     if (g_present_alloc_fence[alloc_i]) {
@@ -10228,6 +10499,7 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
     }
     id<MTLCommandBuffer> cb = [g_q commandBuffer];
     if (!present_encode_m4(cb, src, dr.texture, crop, alloc_i)) { return 0; }
+    __block double pg_commit_at = 0;   // DM_NVN_PASSGPU timeline: when this blit was committed
 
     NvPresentProbe *probe = ticket % 120 == 0 ? [NvPresentProbe new] : nil;
     if (probe) { probe->lock = (os_unfair_lock)OS_UNFAIR_LOCK_INIT; probe->ticket=ticket;probe->frame=frame;probe->queued=queued_at; }
@@ -10237,6 +10509,7 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
         if (f.status == MTLCommandBufferStatusCompleted) atomic_fetch_add(&g_displayed_n, 1);
 #endif
         present_probe_note(probe,2,f.GPUStartTime,f.GPUEndTime);
+        mtl_pg_event('P', ticket, frame, queued_at, pg_dr, pg_commit_at, f.GPUStartTime, f.GPUEndTime);
         pthread_mutex_lock(&g_pq_mu); if (ticket > g_pq_done) g_pq_done = ticket; g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
     }];
     pthread_mutex_lock(&g_pq_mu); g_pq_inflight++; pthread_mutex_unlock(&g_pq_mu);
@@ -10249,6 +10522,7 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
         CFTimeInterval tt = d.presentedTime;
         if (tt > 0) atomic_fetch_add(&g_displayed_n, 1);
         g_pres[pn % PRING] = (pres_ent){pn, tt > 0 ? tt : -1};
+        mtl_pg_event('D', pn, 0, tt > 0 ? tt : -1, 0, 0, 0, 0);
         present_probe_note(probe,4,tt > 0 ? tt : -1,0);
     }];
 #endif
@@ -10262,13 +10536,15 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
 #if TARGET_OS_SIMULATOR
         [dr present];
 #else
-        if (!supplied && period > 0) [dr presentAfterMinimumDuration:period]; else [dr present];
+        if (!supplied && period > 0 && g_dm_present_mindur) [dr presentAfterMinimumDuration:period]; else [dr present];
 #endif
         present_probe_note(probe,1,scheduled_at,0);
         if (!supplied) classic_present_done();
     }];
     if (probe) probe->commit = CACurrentMediaTime();
+    pg_commit_at = CACurrentMediaTime();
     [cb commit];
+    pthread_mutex_lock(&g_pq_mu); if (ticket > g_pq_committed) { g_pq_committed = ticket; pthread_cond_broadcast(&g_pq_cv); } pthread_mutex_unlock(&g_pq_mu);
     if (target_ts > 0) {
         static double leads[300], e2e[300];   // e2e: game enqueue -> system-scheduled present (including the time waiting in the queue for the display-link callback), the full span of input latency that our side can read
         static uint64_t lead_n;
@@ -10466,7 +10742,9 @@ void mtl_link_pause(int on);
 // When turned on, also clear the frames already queued: the system first stops the display-link callback and only afterwards notifies about going to the background, and in that gap the game has already filled the swapchain and is stuck at "before acquiring the next texture, wait for its previous present to be processed"
 // (hle_nvn.c nvnWindowAcquireTexture -> mtl_present_wait). Without clearing, the game cannot advance a single tick during those 2.5 seconds of waiting for the save, and the save is not written (the same pattern three times in player logs: 3 frames queued, 0 submits)
 void mtl_present_discard(int on) { atomic_store(&g_present_discard, on != 0); if (on) present_drop_for_suspend(); }
+extern _Atomic uint64_t dm_present_ns;   // hle_thread.c: when the last present was made. DM_HITCH_DUMP stays silent while this is 0, which it always was in this renderer
 uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
+    atomic_store(&dm_present_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
     if (atomic_load(&g_present_discard)) return 0;   // Ticket number 0 = no pending present; the swapchain texture acquire does not wait
     if (t) { xv_check(t->serial, 0, 0, "出图"); if (g_xv_npresent < 128) g_xv_present[g_xv_npresent++] = t->serial; }
     static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, present_start);
@@ -10532,6 +10810,22 @@ void mtl_present_wait(uint64_t tk) {
         }
         if (active && !g_stall_red && now - from >= STALL_RED_NS) { g_stall_red = 1; MLOG("【红】显示节拍激活中连续 %.1f 秒没回调，出图全靠兜底丢帧，画面不动", (now - from) / 1e9); }
     }
+    pthread_mutex_unlock(&g_pq_mu);
+}
+// Ordered presents (see g_dm_present_ordered): called by nvnWindowAcquireTexture before the game starts on its next frame. A present that finished or was
+// given up counts as committed, the discard flag (the app leaving the foreground) ends the wait as it ends mtl_present_wait, and the display-link path,
+// which takes frames on its own ticks, is left alone.
+void mtl_present_order_wait(void) {
+    static int read_env;
+    if (!read_env) { read_env = 1; const char *e = getenv("DM_PRESENT_ORDERED"); g_dm_present_ordered = e ? atoi(e) : 2; if (g_dm_present_ordered < 0 || g_dm_present_ordered > 2) g_dm_present_ordered = 2;
+        const char *m = getenv("DM_PRESENT_MINDUR"); if (m && !atoi(m)) g_dm_present_mindur = 0;
+        MLOG("[present] classic path: ordered presents %d (DM_PRESENT_ORDERED), minimum duration %d (DM_PRESENT_MINDUR)", g_dm_present_ordered, g_dm_present_mindur); }
+    int mode = g_dm_present_ordered; if (mode <= 0) return;
+    pthread_mutex_lock(&g_pq_mu);
+    uint64_t in = g_pq_in;
+    while (!g_link_owns_layer && !atomic_load(&g_present_discard) &&
+           ((g_pq_committed > g_pq_done ? g_pq_committed : g_pq_done) < in || (mode >= 2 && in > 1 && g_pq_done < in - 1)))
+        pthread_cond_wait(&g_pq_cv, &g_pq_mu);
     pthread_mutex_unlock(&g_pq_mu);
 }
 // Wait until all queued presents have been processed (used by mtl_finish = nvnQueueFinish etc.): goes through mtl_present_wait, so there is still a fallback when the display link stops (real device: the game called QueueFinish once while the display link was stopped,

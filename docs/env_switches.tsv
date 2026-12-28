@@ -17,6 +17,19 @@ DM_AUDIO_SESSION_CATEGORY	player	`solo` uses the normal solo audio session; `pla
 DM_AUDREN_TRACE	diagnostic	When set, the CPU audio renderer logs every update with the number of frames rendered since the previous one
 DM_AV1_DAV1D	switch	`=1` decodes AV1 movies with dav1d even where VideoToolbox decodes AV1 (Apple M3 and A17 Pro on), to compare the two or to check the path older chips take (`hle_movie_av1.c`)
 DM_BOOTPROF	diagnostic	When set, logs boot timing: the loader's breakdown (mapping, relocation, probes), Metal library loading, pipeline creation, texture uploads and the first present
+DM_BROFORCE_BATCH_UPDATES	switch	Broforce: `=1` keeps a buffer blit open across pure cache invalidations so that the uniform update after them joins it
+DM_BROFORCE_DEFER_GEOMETRY	switch	Broforce: `=1` holds a vertex or index upload made before its buffer is bound and resolves it at the draw (`[bf-defer]`)
+DM_BROFORCE_FAST	switch	Broforce: `=1` (the handheld preset) turns on the upload fast path of the legacy renderer, which the other `DM_BROFORCE_*` switches refine; `=0` renders as the plain legacy renderer does
+DM_BROFORCE_HALF_SCENE	switch	Broforce: `=1` (the handheld preset) renders eligible 1280x720 offscreen colour targets at 640x360; `=0` renders them at full size (about 4.5 ms more GPU time a frame on the iPad 7)
+DM_BROFORCE_INDEX_BYTES	switch	Broforce: `=1` reads a draw's index bytes to bound the vertices it fetches when a stream binds more than its latest upload wrote
+DM_BROFORCE_INPASS_CLEAR	switch	Broforce: `=1` draws a full depth and stencil clear inside the open pass (off: at most a few percent on the iPad 7)
+DM_BROFORCE_PASS_REUSE	switch	Broforce: `=1` renders the window's load passes over the visible 1280x720 area only
+DM_BROFORCE_SHADER_BARRIER	switch	Broforce: `=1` keeps the open pass across a barrier that only invalidates shader or texture caches while provisional geometry is waiting
+DM_BROFORCE_STORE_UNWRITTEN	switch	Broforce: `=1` does not store an attachment at the end of a pass that loaded it and never wrote it (off: at most a few percent on the iPad 7)
+DM_BROFORCE_TRACE_UPLOADS	diagnostic	Broforce: `=1` logs the fast path's counters every 300 frames (`[bf-upload]`, `[bf-reject]`, `[bf-defer]`, `[bf-pass]`, `[bf-ends]`, `[copy-batch]`)
+DM_BROFORCE_WIDE_QUEUE	switch	Broforce: `=1` raises the fast path's held upload limit from 32 to 64
+DM_BROFORCE_WIDTH	switch	Broforce on iOS: the widest Metal drawable in pixels (640 to 4096, default 1280); `=0` (the handheld preset) uses the display's own resolution
+DM_BROFORCE_WRITE_RANGES	switch	Broforce: `=1` tracks pending GPU writes as byte ranges per submission, not as pages, when deciding whether an upload's source can be read directly
 DM_BUNDLE_ID	switch	Overrides the iOS app's bundle ID in `build_ipa.sh` (default `org.nxnative.<title ID in lowercase>`)
 DM_CHEATS	path	Folder of Atmosphère cheat files: `<folder>/<build ID>.txt` or an SD-card layout (`atmosphere/contents/<title ID>/cheats/`) under it (default `<DM_ROOT>/cheats`); the Mac menu lists and toggles them
 DM_CHEATS_ANY_BUILD	switch	`1` loads a cheat file written for another build of the game when it is the only one (its addresses may not fit: for `cheat_anchor.py` checks)
@@ -135,6 +148,7 @@ DM_NVN_CBDUMP_KEY	diagnostic	`=<shader key>`: limits `DM_NVN_CBDUMP` to draws us
 DM_NVN_CBLOG	diagnostic	`=1` logs the command memory the game adds to command buffers (`AddCommandMemory`: the first 60, then every 500th) and the out-of-memory callbacks
 DM_NVN_CLEARLOG	diagnostic	`=1` logs the first 40 colour clears drawn as a triangle (inside a pass, with a partial channel mask or a partial scissor)
 DM_NVN_CMDSTAT	diagnostic	`=1` logs every 300 frames the command recording usage: bytes and records per frame, command memory segment sizes, out-of-memory callbacks, host segments, count and bytes per command type
+DM_NVN_COPY_BATCH	switch	legacy renderer: `=n` encodes the buffer copies and inline uniform updates that arrive between two encoders as one compute dispatch when at least n are waiting (`=1` in the Broforce preset; `0`, the default, leaves each a blit command)
 DM_NVN_COUNT	diagnostic	`1` counts every NVN call (the counting trampolines) and writes the per-frame call lines; off by default (on with a `DM_NVN_TSV` table that has call rows), the count is an atomic add all recording threads share
 DM_NVN_CPUPROF	diagnostic	1 records CPU wall/time/instruction totals by renderer operation; off by default.
 DM_NVN_CSH_PRESCAN	diagnostic	`0` runs the compute-hoist scan at every pass's first draw even when no dispatch follows (as before; for timing)
@@ -191,6 +205,7 @@ DM_NVN_PASSDUMP_ALL	diagnostic	`=1` makes `DM_NVN_PASSDUMP` record every draw an
 DM_NVN_PASSDUMP_EVERY	diagnostic	Frame interval for periodic render-pass binding dumps.
 DM_NVN_PASSGPU	diagnostic	`=<file>` writes the GPU time of each render and compute pass from stage-boundary timestamp counters (off under Metal 4); also gives each dispatch its own encoder
 DM_NVN_PASSGPU_SERIAL	diagnostic	`=1` makes each encoder on the main command buffer wait until all earlier work has finished, so `DM_NVN_PASSGPU` times read each pass's exclusive time (totals read high)
+DM_NVN_PASS_FENCE	diagnostic	legacy renderer: `=0` drops the explicit fence between consecutive encoders, for measuring its cost; wrong where guest memory is aliased through different Metal objects
 DM_NVN_POOL_CHUNKS	switch	`0` wraps a memory pool of 512 MB or more whole in one buffer, as before; by default it is wrapped in overlapping 16 MB chunks made as draws reach them, so only the parts in use are wired
 DM_NVN_PREDICT	switch	`0` turns off the parallel precompile look-ahead: a pipeline miss compiles only the pipeline it needs
 DM_NVN_PREFETCH	switch	`0` turns off loading a program's shader libraries in the background when the game makes it (`nvnProgramSetShaders`); they load at its first draw instead
@@ -278,10 +293,13 @@ DM_PICTURE_FIT	player	`fill` scales the 16:9 picture on the iPhone and iPad unti
 DM_PREEMPT	switch	`0` / `1` overrides the profile's `core_preempt`: also check already-runnable higher-priority peers on the caller's core after every thread SVC
 DM_PRELOAD	diagnostic	Set: on the Mac, runs the host's early background loading (`dm_host_preload_start`) as the iOS app does, to exercise that path
 DM_PRESENT_FIFO	switch	`0` makes the display link take the newest queued frame each tick, as before; by default it shows frames in order, at most one tick behind
+DM_PRESENT_FILTER	player	legacy renderer: `sharp` enlarges the picture with sharp bilinear sampling (each texel flat, blended over one output pixel at its edges), for pixel art; default plain bilinear
 DM_PRESENT_HZ	switch	`=<N>`: the frequency of presentation pacing (default 60); `0` means no frame limit and is for performance profiling only
 DM_PRESENT_INTERVAL	switch	`display` presents one frame per display-link tick whatever interval the game sets; `game` follows the game's present interval (default: the profile's `present_interval`)
 DM_PRESENT_LATENCY	switch	`=1` or `2`: overrides the display link's preferred frame latency for every screen and window mode; larger positive values use 2 (default 2 in variable-refresh fullscreen, 1 otherwise)
 DM_PRESENT_LINK	switch	Present pacing: `0` acquires the drawable itself, `1` (the default) presents on a 60 Hz display link, `2` uses a 120 Hz display link with a frame every other tick
+DM_PRESENT_MINDUR	diagnostic	`=0` presents classic-path drawables with `-present` in place of `-presentAfterMinimumDuration:`, for measurement
+DM_PRESENT_ORDERED	switch	classic present path (no display link): `1` makes the next swap-chain acquire wait until every queued present has its blit committed, `2` (default) also until the present before the newest has finished on the GPU, `0` neither
 DM_PRESENT_SNAP	player	`=<n>`: present snapshots, a ring of n host textures (2 to 4; `1` = 2) the presents are copied to so the game's swapchain texture is free at once; `0` off (default: the profile's `present_snap`)
 DM_PRESENT_UPSCALE	player	`metalfx` scales a picture smaller than its rectangle on the screen through MetalFX's spatial scaler; `off` (the default) scales it bilinearly
 DM_PREV_PROGRAM	switch	What `oe::GetPreviousProgramIndex` answers (default -1, started from HOME); `oe::ExecuteProgram` sets it for the program it starts

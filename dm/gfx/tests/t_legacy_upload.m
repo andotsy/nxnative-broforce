@@ -101,7 +101,7 @@ int main(void) { @autoreleasepool {
     assert(!bf_pending && !g_nubd);
     printf("Repeated uploads: %llu passes, %u forwarded, %u same-target, %u superseded\n",
            (unsigned long long)(g_stat_pass-before),bf_counts.forwarded,bf_counts.same_rt,bf_counts.coalesced);
-    if (bf_fast()) assert(g_stat_pass-before == 3 && bf_counts.coalesced > 0);
+    if (bf_fast()) assert(g_stat_pass-before == (bf_wide_queue ? 2 : 3) && bf_counts.coalesced > 0);
     else assert(g_stat_pass-before == 37);
 
     // Ordering bits remain a real boundary, even alongside an invalidation.
@@ -298,13 +298,13 @@ int main(void) { @autoreleasepool {
         record(OP_BARRIER,&order,sizeof order);
         record(OP_BIND_VBUF1,&(p_bind_vbuf1){.addr=base+61440,.size=4096},sizeof(p_bind_vbuf1));
         record(OP_DRAW_IDX,&draw,sizeof draw);
-        for (int i=0; i<33; i++) copy(cpu+64,base+45056+i*32,sizeof second);
+        for (unsigned i=0; i<=bf_queue_limit(); i++) copy(cpu+64,base+45056+i*32,sizeof second);
         record(OP_END,NULL,0); mtl_exec(commands);
         assert(mtl_wait(mtl_sub_commit(),5000000000ull) && !mtl_last_commit_error());
         assert(g_stat_pass-before==2 && !bf_pending && !bf_unresolved);
-        assert(bf_counts.boundary==bounds+1 && bf_counts.late_flushed==flushed+33);
+        assert(bf_counts.boundary==bounds+1 && bf_counts.late_flushed==flushed+bf_queue_limit()+1);
         assert(!memcmp(mem+61440,second,sizeof second));
-        for (int i=0; i<33; i++) assert(!memcmp(mem+45056+i*32,second,sizeof second));
+        for (unsigned i=0; i<=bf_queue_limit(); i++) assert(!memcmp(mem+45056+i*32,second,sizeof second));
 
         // No forward should be reported if scissoring discards the draw.
         unsigned skipped=bf_counts.skipped;
@@ -362,13 +362,15 @@ int main(void) { @autoreleasepool {
                             shader|4, shader|8, shader|0x40, shader|0x80, shader|0x100};
         for (unsigned b=0; b<sizeof masks/sizeof masks[0]; b++) {
             uint32_t bits=masks[b];
-            unsigned expect=(bits==texture || (bf_shader_barrier && b<2)) ? 12 : 0;
+            // Match both upload bits at the far end of the extended queue.
+            unsigned pairs=bf_wide_queue ? 32 : 12;
+            unsigned expect=(bits==texture || (bf_shader_barrier && b<2)) ? pairs : 0;
             unsigned matched=bf_counts.bar_draws, held=bf_counts.bar_kept;
             unsigned late=bf_counts.late_flushed;
             used=0; before=g_stat_pass; forwarded=bf_counts.forwarded;
             mtl_sub_begin();
             record(OP_DRAW_IDX,&draw,sizeof draw);
-            for (unsigned j=0; j<12; j++) {
+            for (unsigned j=0; j<pairs; j++) {
                 uint64_t stream = base+36864+256*j;
                 draw.ibuf=stream+64;
                 memset((void *)stream,0,80);
@@ -380,14 +382,14 @@ int main(void) { @autoreleasepool {
             }
             record(OP_END,NULL,0); mtl_exec(commands);
             assert(mtl_wait(mtl_sub_commit(),5000000000ull) && !mtl_last_commit_error());
-            assert(bf_counts.forwarded-forwarded==expect && g_stat_pass-before==13-expect);
+            assert(bf_counts.forwarded-forwarded==expect && g_stat_pass-before==pairs+1-expect);
             assert(bf_counts.bar_draws-matched==(b<2 ? expect : 0));
             assert(bf_counts.bar_kept-held==bf_counts.bar_draws-matched);
-            assert(bf_counts.late_flushed-late==2*(12-expect));
+            assert(bf_counts.late_flushed-late==2*(pairs-expect));
             assert(!bf_carried && !bf_pending && !bf_unresolved);
             [tex getBytes:pixels bytesPerRow:16 fromRegion:MTLRegionMake2D(0,0,4,2) mipmapLevel:0];
             for (int j=0; j<8; j++) assert(pixels[j*4]==0 && pixels[j*4+3]==255);
-            for (int j=0; j<12; j++) {
+            for (int j=0; j<pairs; j++) {
                 const uint8_t *p=mem+36864+256*j;
                 assert(!memcmp(p,second,sizeof second) && !memcmp(p+64,j%2?high:low,sizeof low));
             }
@@ -483,12 +485,16 @@ int main(void) { @autoreleasepool {
                 assert(!bf_blit_hold && !g_blit);
                 printf("Blit case %d: %llu encoder waits, merged=%u\n",test,
                     (unsigned long long)(g_pass_order_waits-waits),expect);
-                // The follow-up copy lands after the postponed boundary.
-                assert(g_pass_order_waits-waits==((expect && test!=6) ? 1 : 2));
+                // The follow-up copy lands after the postponed boundary. With batched copies (DM_NVN_COPY_BATCH) the copy
+                // and the update share one compute encoder unless one touches what the other reads or writes: the update
+                // into the copy's source (1) or destination (2), and the copy that reads the update back (6), close the batch.
+                if (g_copy_batch>0) assert(g_pass_order_waits-waits==((test==1 || test==2 || test==6) ? 2 : 1));
+                else assert(g_pass_order_waits-waits==((expect && test!=6) ? 1 : 2));
             }
             if (bf_trace_uploads) {
-                assert(bf_inline_stats.joined==(bf_batch_updates?3:0));
-                assert(bf_inline_stats.hazards==(bf_batch_updates?2:0));
+                int held_blits=bf_batch_updates && g_copy_batch<=0;   // batched copies open no blit encoder to hold
+                assert(bf_inline_stats.joined==(held_blits?3:0));
+                assert(bf_inline_stats.hazards==(held_blits?2:0));
                 mtl_set_frame(2100); bf_report();
             }
         }
@@ -574,7 +580,141 @@ int main(void) { @autoreleasepool {
         }
         printf("Scene %lux%lu: scissor, color, depth and all copies passed\n",
             (unsigned long)surface.width,(unsigned long)surface.height);
+        // A full clear must cover the backing store. The middle draw uses
+        // only the visible crop, then the last one goes outside it.
+        tex_t window=color; window.serial=934; window.off=0x1000000;
+        window.d.width=1920; window.d.height=1080; window.d.flags=NVN_TEXTURE_FLAGS_DISPLAY;
+        tex_t wz=z; wz.serial=935; wz.off=0x2000000; wz.d.width=1920; wz.d.height=1080;
+        mtl_tex_init(&window); mtl_tex_init(&wz); mtl_xv_window_tex(window.serial);
+        mtl_sub_begin(); state_reset(); used=0;
+        p_set_rt win={.n=1,.color={&window},.depth=&wz};
+        R.rt=win; R.has_rt=1; R.clear_c[0]=R.clear_d=R.clear_s=1;
+        R.cc[0]=MTLClearColorMake(0,0,1,1); R.cd=1; R.cs=19;
+        rp_flush();
+        state_op(OP_BIND_PROGRAM,&(p_bind_program){.prog=&prog,.stages=3});
+        state_op(OP_BIND_VATTR,&(p_bind_vattr){.n=1,.st={0x0a}});
+        state_op(OP_BIND_VSTREAM,&(p_bind_vstream){.n=1,.st={{.stride=4}}});
+        state_op(OP_BIND_VBUF1,&(p_bind_vbuf1){.addr=vb,.size=4096});
+        vp.v[0][2]=1920; vp.v[0][3]=1080;
+        record(OP_VIEWPORTS,&vp,sizeof vp);
+        record(OP_SCISSOR,&(p_scissor){0,0,1280,720},sizeof(p_scissor));
+        record(OP_DRAW_IDX,&tri,sizeof tri);
+        record(OP_SET_RT,&win,sizeof win);
+        record(OP_CLEAR_DS,&(p_clear_ds){.depth=.5,.depth_mask=1,.stencil=3,.stencil_mask=255},sizeof(p_clear_ds));
+        record(OP_DRAW_IDX,&tri,sizeof tri);
+        record(OP_SCISSOR,&(p_scissor){1600,900,64,64},sizeof(p_scissor));
+        record(OP_DRAW_IDX,&tri,sizeof tri);
+        record(OP_END,NULL,0);
+        before=g_stat_pass; mtl_exec(commands);
+        assert(mtl_wait(mtl_sub_commit(),5000000000ull) && !mtl_last_commit_error());
+        assert(!bf_window_pass && !g_enc && g_stat_pass-before==2);
+        if (bf_trace_uploads && bf_pass_reuse) {
+            assert(bf_pass_stats.window_passes==1 && bf_pass_stats.window_splits==1);
+            assert(bf_pass_stats.window_clears==1);
+        }
+        if (bf_pass_reuse) {
+            // Read across the scissor edge in both planes. Only the first
+            // sample should have been touched by the in-pass clear.
+            cb=q_cb(); bl=[cb blitCommandEncoder];
+            for (int plane=0;plane<2;plane++)
+                [bl copyFromTexture:tex_mtl(&wz) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(1279,719,0)
+                    sourceSize:MTLSizeMake(2,1,1) toBuffer:ds destinationOffset:plane*256
+                    destinationBytesPerRow:256 destinationBytesPerImage:256
+                    options:plane?MTLBlitOptionStencilFromDepthStencil:MTLBlitOptionDepthFromDepthStencil];
+            [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            assert(!cb.error && ((float *)ds.contents)[0]==.5f && ((float *)ds.contents)[1]==1.f);
+            assert(((uint8_t *)ds.contents)[256]==3 && ((uint8_t *)ds.contents)[257]==19);
+        }
+        region=(NVNcopyRegion){.xoffset=1279,.yoffset=719,.width=2,.height=2,.depth=1};
+        mtl_read_texels(&window,0,0,&region,px,8,16);
+        assert(px[0]==255 && !px[2] && px[6]==255 && px[10]==255 && px[14]==255);
+        region.xoffset=1600; region.yoffset=900;
+        mtl_read_texels(&window,0,0,&region,px,8,16);
+        assert(px[0]==255 && !px[2]);
+        printf("Window crop, partial clear and wider scissor passed (reuse=%d)\n",bf_pass_reuse);
+        if (bf_trace_uploads && bf_pass_reuse) { mtl_set_frame(2700); bf_report(); }
+        state_reset(); mtl_tex_release(&window); mtl_tex_release(&wz);
+        // A second pass on the scene targets with depth writes off. Depth and stencil are loaded and not written,
+        // so they keep their content whether the store is skipped (DM_BROFORCE_STORE_UNWRITTEN) or not.
+        mtl_sub_begin(); state_reset(); used=0;
+        R.rt=(p_set_rt){.n=1,.color={&color},.depth=&z}; R.has_rt=1;
+        state_op(OP_BIND_PROGRAM,&(p_bind_program){.prog=&prog,.stages=3});
+        state_op(OP_BIND_VATTR,&(p_bind_vattr){.n=1,.st={0x0a}});
+        state_op(OP_BIND_VSTREAM,&(p_bind_vstream){.n=1,.st={{.stride=4}}});
+        state_op(OP_BIND_VBUF1,&(p_bind_vbuf1){.addr=vb,.size=4096});
+        vp.v[0][2]=1280; vp.v[0][3]=720;
+        S.ds.dw=0;   // as the game's copy-back passes: the default state leaves depth writes on, which counts as written
+        record(OP_VIEWPORTS,&vp,sizeof vp);
+        record(OP_SCISSOR,&(p_scissor){0,0,1280,720},sizeof(p_scissor));
+        record(OP_DRAW_IDX,&tri,sizeof tri);
+        record(OP_END,NULL,0);
+        unsigned stores=bf_pass_stats.stores_skipped;
+        before=g_stat_pass; mtl_exec(commands);
+        assert(mtl_wait(mtl_sub_commit(),5000000000ull) && !mtl_last_commit_error());
+        assert(g_stat_pass-before==1);
+        if (bf_trace_uploads) assert(bf_pass_stats.stores_skipped-stores==(bf_store_unwritten?2:0));
+        for (int round=0;round<2;round++) {
+            cb=q_cb(); bl=[cb blitCommandEncoder];
+            for (int plane=0;plane<2;plane++)
+                [bl copyFromTexture:depth sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(100,100,0)
+                    sourceSize:MTLSizeMake(1,1,1) toBuffer:ds destinationOffset:plane*256
+                    destinationBytesPerRow:256 destinationBytesPerImage:256
+                    options:plane?MTLBlitOptionStencilFromDepthStencil:MTLBlitOptionDepthFromDepthStencil];
+            [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            assert(!cb.error);
+            if (!round) {
+                assert(*(float *)ds.contents==.25f && ((uint8_t *)ds.contents)[256]==37);
+                region=(NVNcopyRegion){.xoffset=100,.yoffset=100,.width=2,.height=2,.depth=1};
+                mtl_read_texels(&color,0,0,&region,px,8,16); assert(px[0]==255 && !px[1] && !px[2]);
+                // A full depth and stencil clear between two draws of one pass. DM_BROFORCE_INPASS_CLEAR draws
+                // it inside the pass; otherwise it closes the pass and becomes the next one's load action.
+                mtl_sub_begin(); used=0;
+                record(OP_DRAW_IDX,&tri,sizeof tri);
+                record(OP_CLEAR_DS,&(p_clear_ds){.depth=.75,.depth_mask=1,.stencil=5,.stencil_mask=255},sizeof(p_clear_ds));
+                record(OP_DRAW_IDX,&tri,sizeof tri);
+                record(OP_END,NULL,0);
+                unsigned clears=bf_pass_stats.inpass_clears;
+                before=g_stat_pass; mtl_exec(commands);
+                assert(mtl_wait(mtl_sub_commit(),5000000000ull) && !mtl_last_commit_error());
+                assert(g_stat_pass-before==(bf_inpass_clear?1:2));
+                if (bf_trace_uploads) assert(bf_pass_stats.inpass_clears-clears==(bf_inpass_clear?1:0));
+            } else assert(*(float *)ds.contents==.75f && ((uint8_t *)ds.contents)[256]==5);
+        }
+        printf("Unwritten depth kept and full mid-pass clear passed (skipStore=%d inPassClear=%d)\n",bf_store_unwritten,bf_inpass_clear);
         state_reset(); mtl_tex_release(&color); mtl_tex_release(&z); mtl_tex_release(&out);
+    }
+    {   // Ordered buffer copies between passes, as blit commands or batched into compute dispatches (DM_NVN_COPY_BATCH): the bytes
+        // must come out as if each copy ran alone, in the order given.
+        enum { POOL=65536, NPOOL=7 };
+        uint8_t *pm[NPOOL]; uint64_t pa[NPOOL];
+        for (int i=0;i<NPOOL;i++) { pm[i]=mmap(NULL,POOL,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0); assert(pm[i]!=MAP_FAILED); mtl_pool_add(pm[i],POOL); pa[i]=(uintptr_t)pm[i]; }
+        uint8_t *A=pm[0], *B=pm[1]; uint64_t a=pa[0], b=pa[1];
+        for (unsigned i=0;i<8192;i++) A[i]=(uint8_t)(i*7+3);
+        uint8_t was[8192]; memcpy(was,A,sizeof was);
+        uint8_t block[144]; for (unsigned i=0;i<sizeof block;i++) block[i]=(uint8_t)(200-i);
+        unsigned long long batches=g_bcb_stat.batches, closed=g_bcb_stat.conflicts;
+        mtl_sub_begin();
+        mtl_sub_copy(a,b,256);                 // 1: plain
+        mtl_sub_copy(b,b+512,256);             // 2: reads what 1 wrote
+        mtl_sub_copy(a+256,b+64,64);           // 3: writes over part of 1's destination, after 2 has read it
+        mtl_sub_copy(a+700,a+2048,260);        // 4: within one buffer
+        mtl_sub_update(block,b+1024,sizeof block);   // 5: an inline update
+        mtl_sub_copy(b+1024,a+4096,sizeof block);    // 6: reads the update
+        for (unsigned i=0;i<600;i++) mtl_sub_copy(a+4400+4*i,b+8192+8*i,4);   // more copies than one batch holds (sources no earlier copy wrote)
+        for (int k=2;k<NPOOL;k++) mtl_sub_copy(a+16*(unsigned)k,pa[k]+32,16);   // more destination buffers than one dispatch takes
+        mtl_sub_copy(pa[2]+32,pa[3]+4096,16);  // and a read of one of them
+        assert(mtl_wait(mtl_sub_commit(),5000000000ull) && !mtl_last_commit_error());
+        assert(!memcmp(A,was,2048));           // the sources are untouched
+        assert(!memcmp(B,was,64) && !memcmp(B+64,was+256,64) && !memcmp(B+128,was+128,128));
+        assert(!memcmp(B+512,was,256));        // copy 2 saw copy 1, not copy 3
+        assert(!memcmp(A+2048,was+700,260));
+        assert(!memcmp(B+1024,block,sizeof block) && !memcmp(A+4096,block,sizeof block));
+        for (unsigned i=0;i<600;i++) assert(!memcmp(B+8192+8*i,was+4400+4*i,4));
+        for (int k=2;k<NPOOL;k++) assert(!memcmp(pm[k]+32,was+16*(unsigned)k,16));
+        assert(!memcmp(pm[3]+4096,was+32,16));
+        if (g_copy_batch>0) assert(g_bcb_stat.batches>batches && g_bcb_stat.conflicts>=closed+3);
+        else assert(g_bcb_stat.batches==batches);
+        printf("Ordered buffer copies passed (batch=%d, %llu batches, %llu closed by an overlap)\n",g_copy_batch,g_bcb_stat.batches-batches,g_bcb_stat.conflicts-closed);
     }
     return 0;
 } }

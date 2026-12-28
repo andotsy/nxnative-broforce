@@ -593,6 +593,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Found on:** [The Legend of Zelda: Breath of the Wild — upscaling and measurements](../../dm/games/01007EF00011E000/README.md#upscaling-current).
 - **Limit:** the scaler takes the presented frame, including any filtering and HUD drawing the game already performed. Feeding it an earlier scene target would mean replacing a draw of the game's own, and nothing general identifies which draw is a plain upscale. Scaler support is checked at runtime; unsupported devices, sizes and formats use standard scaling.
 
+### Sharp bilinear for an enlarged picture
+
+- **Symptom:** a pixel-art game looks soft on a screen larger than its picture: a 1280x720 picture on a 2160 pixel wide screen is enlarged 1.69 times, and plain bilinear sampling spreads every texel edge over up to a texel.
+- **Fix:** `DM_PRESENT_FILTER=sharp` (legacy renderer) makes the present's fragment shader keep each texel flat and blend with its neighbour only across one output pixel at the texel's edge, through the same bilinear sampler. Nearest sampling would give texels of uneven width, which shows when the picture scrolls. It applies only when the picture is enlarged; the default stays plain bilinear, which suits rendered 3D pictures better. It needs the drawable at the screen's own resolution to have an effect.
+- **Found on:** [Broforce](../../dm/games/010060A00B53C000/README.md#picture-sharpness) on the iPad 7, whose preset sets it together with a full-resolution drawable; 60 frames a second held with both.
+- **Not checked:** a measurement of the blit's own GPU time, and the Mac.
+
 ### The NVN present crops by the vi layer crop
 
 - **Symptom:** in handheld mode the picture fills only two thirds of the screen's width and height, in the bottom-left corner (the top-left with the upper-left origin), the rest black.
@@ -942,6 +949,16 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Found on:** [Absolum](../../dm/games/0100A83022A22000/README.md) (FNA3D's NVN driver, `FNA3D_Driver_NVN.cpp`).
 
 ## Uniforms, copies and ordering
+
+### Buffer copies between passes as one compute dispatch
+
+- **Symptom:** on an older Apple GPU the frame's GPU time grows with the number of draws although the passes are small, and a per-pass timing (`DM_NVN_PASSGPU`) shows most of the time between the passes, not in them.
+- **Cause:** NVN applies `CopyBufferToBuffer` and `UpdateUniformBuffer` in command order, so the legacy renderer encodes each one as a copy in a blit encoder between two passes. On the A10 the time between two render passes grows by about 30 µs per copy and 35 µs per KiB copied. A game that uploads the vertices, the indices and a uniform block of nearly every draw this way pays for it: Broforce issued about 160 copies a frame at 84 draws, and 9.3 of the frame's 15.5 ms of GPU time lay between its 37 passes, which themselves took 5.7 ms.
+- **Fix:** with `DM_NVN_COPY_BATCH=n` (`1` in the Broforce preset, off by default) the copies that arrive between two encoders are collected and encoded as one compute dispatch just before the next encoder of the submission begins or the submission is committed: one thread per 32-bit word finds its copy in a table by binary search; a dispatch takes up to four source and four destination buffers. The order is kept: a copy that reads or writes what an earlier copy of the batch writes, or writes what one reads, closes the batch first, and so does any other blit. A copy that is not word-aligned goes the old way. The compute encoder takes the same pass-order fence as the blit encoder it replaces.
+- **Checks:** `t_legacy_upload` ends with ordered copies whose result depends on their order (a read of an earlier copy's destination, a later overlapping write, an inline update read back, 600 copies in a row, six destination buffers) and runs with the switch on and off; the whole upload suite also runs once more with it on. On the iPad 7, alternated every 180 frames in one run: GPU time per frame 15.9 to 11.3 ms standing in a level, and 18.1 to 10.4 ms (95th percentile 27.3 to 12.5 ms) running and firing, where the frame rate went from 44.2 to 56.1 and frames over 20 ms from 37.7 % to 3.1 %.
+- **Measured beside it:** dropping the explicit fence between encoders (`DM_NVN_PASS_FENCE=0`, for measurement only) changed nothing without the batch (15.9 ms) and 0.4 ms with it.
+- **Found on:** [Broforce](../../dm/games/010060A00B53C000/README.md#buffer-copies-between-passes) on the iPad 7.
+- **Not checked:** other games, and GPUs after the A10.
 
 ### Bindless handles read from guest memory directly
 

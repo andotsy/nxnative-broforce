@@ -30,7 +30,7 @@ The handheld preset enables `DM_BROFORCE_FAST=1`. The legacy backend can draw fr
 
 Broforce often copies sprite data before binding its destination. On an A10, 276,527 of 284,938 copies rejected as unbound matched a vertex buffer at the next draw. The next draw must still validate the range before it can use the upload source.
 
-With `DM_BROFORCE_DEFER_GEOMETRY=1`, the legacy renderer can hold these copies in the same 32-entry queue as pre-bound uploads. At a direct indexed draw, every new destination must resolve to a vertex or index range. A partial upload requires a bounded index check when the vertex binding is wider than the copied range. An incompatible draw, conflicting copy, ordering barrier or pass end drains the queue in order. Set `DM_BROFORCE_DEFER_GEOMETRY=0` to compare against the pre-bound path while keeping the other optimizations.
+With `DM_BROFORCE_DEFER_GEOMETRY=1`, the legacy renderer can hold these copies in the same queue as pre-bound uploads. At a direct indexed draw, every new destination must resolve to a vertex or index range. A partial upload requires a bounded index check when the vertex binding is wider than the copied range. An incompatible draw, conflicting copy, ordering barrier or pass end drains the queue in order. Set `DM_BROFORCE_DEFER_GEOMETRY=0` to compare against the pre-bound path while keeping the other optimizations.
 
 The Mac Metal test binds twelve successive vertex and index pairs after copying them. It verifies one pass with deferred geometry enabled, thirteen with it disabled, and the resulting pixels and destination bytes. The effect on frame pacing still needs device testing.
 
@@ -56,15 +56,60 @@ With `DM_BROFORCE_BATCH_UPDATES=1`, a buffer copy and a later inline update can 
 
 The `[bf-inline]` line counts 16-bit range checks, false overlaps avoided (`falseHits`), actual overlaps (`realHits`), and draws that still required pending updates to land (`conflicts`). `joinedBlits` counts encoders reused for at least one inline update. `hazards` counts overlaps that required a split. Compare each switch independently with the other set to zero.
 
-### Device measurements
-
 ### Half-resolution scene
 
 With `DM_BROFORCE_HALF_SCENE=1`, the handheld preset renders eligible 1280×720 offscreen color targets at 640×360. The draw viewport and clip rectangles follow the smaller image. Depth and stencil retain their storage, with the render area limited to the color target. Rendering uses one quarter of the original pixels in those passes. Fine details and text drawn into them can look softer. The game still uses its original coordinates for readbacks and texture copies.
 
 The `[bf-scene]` trace reports the number of scaled passes and draws, scaled passes with depth, full-size 720p passes, and full-size transfers for explicit pixel operations. A nonzero `scaledDraws` count confirms the path ran. For an A/B comparison, set `DM_BROFORCE_HALF_SCENE=0` in `Documents/env.txt` and relaunch. This retains the geometry and upload optimizations.
 
-The on-device Metal drawable is capped at 1280 pixels wide to match the handheld picture. UIKit controls keep their native resolution. For a comparison at full display resolution, add `DM_BROFORCE_WIDTH=0` to the app's `Documents/env.txt`. For the original renderer and display resolution together, set `DM_BROFORCE_FAST=0`. Fully quit and relaunch after a change. Remove the override to restore the bundled preset.
+### Render passes
+
+The handheld preset enables two independent options. Set either to `0` in `Documents/env.txt` and fully relaunch to compare it with the preceding behavior.
+
+- `DM_BROFORCE_WIDE_QUEUE=1` raises the deferred upload limit from 32 to 64. The same range checks and barrier rules apply. When the queue fills, further copies follow the ordered path.
+- `DM_BROFORCE_PASS_REUSE=1`: for a 1920×1080 window with a 1280×720 scissor at the origin, eligible load passes render only the visible area. A wider scissor ends that pass first, at the scissor command and again at each draw or clear. Full clears retain the original extent. A scissored depth/stencil clear can stay in the window pass if both planes are present and no upload is pending. An earlier version also skipped a render target assignment that was immediately undone; on the iPad that fired 0 times in 17,700 frames and was removed.
+
+Two further options stay off in the preset. Measured on the iPad 7 on 28 December 2026 at a full-size scene, alternated in one run, both together moved the frame rate from 50.1 to 53.7 and the GPU time per frame from 14.86 to 14.71 ms, either alone less:
+
+- `DM_BROFORCE_STORE_UNWRITTEN=1` does not write an attachment back at the end of a pass that loaded it and never wrote it (depth and stencil in passes that draw with depth writes off). The copy in memory is still the same picture. It relies on the GPU leaving that copy alone when the store action is DontCare.
+- `DM_BROFORCE_INPASS_CLEAR=1` draws a full depth/stencil clear inside the open pass, as scissored clears already are, instead of closing the pass and reopening it with a clear load action.
+
+All four options are plain switches read where each decision is made, so `DM_NVN_UB` can alternate them inside one run: `DM_NVN_UB=store=@set:bf_store_unwritten=1;clear=@set:bf_inpass_clear=1` turns each on for every fourth 180-frame phase. Each phase logs `[ub] phase=… name=… presentMs=… late=… gpuMs=…`; compare a named phase with the `base` phases around it.
+
+The Metal tests exercise all 64 upload bits, force an ordered drain on overflow and check pixels on either side of the window crop after expanding the scissor.
+
+### Frame delivery
+
+Current. The iPad 7 has no display link for Metal layers (iPadOS 15.5), so presents go through the classic path, where each present's blit was committed behind the rendering of later frames. With [ordered presents](../../../docs/reference/frame-rate.md#classic-presents-committed-behind-the-next-frames-rendering) (`DM_PRESENT_ORDERED`, default 2) the same level at the same 15.5 ms of GPU work went from 50.8 to 59.6 frames a second, frames over 20 ms from 58.8 % to 1.0 %, and the time from the game's present call to the screen from 76 to 42 ms. `DM_PRESENT_ORDERED=0` in `Documents/env.txt` restores the earlier behaviour for a comparison.
+
+### Buffer copies between passes
+
+Current. The game uploads the vertices, the indices and a 144-byte uniform block of nearly every draw through `CopyBufferToBuffer` and `UpdateUniformBuffer`: about 106 copies and 50 updates a frame at 84 draws. The fast path forwards the draws to the upload sources, but the copies themselves still ran on the GPU, about 60 of them before each pass began (`[bf-reject] reason=noEncoder`) and the rest when the pass ended. Per-pass timing (`DM_NVN_PASSGPU`) put 9.3 of the frame's 15.5 ms of GPU time between the 37 passes and 5.7 ms in them, and this, not the pass count or the picture size, is why GPU time grew by about 0.12 ms per draw.
+
+The preset sets `DM_NVN_COPY_BATCH=1`: the copies between two passes run as [one compute dispatch](../../../docs/reference/rendering.md#buffer-copies-between-passes-as-one-compute-dispatch). `[copy-batch]` reports the batches, dispatches, copies and bytes of each 300 frames, and how many batches an overlap closed (0 in every level run so far). Measured in one run, alternated every 180 frames:
+
+| Scene | Copies | Frames per second | Frames over 20 ms | GPU ms per frame, median / 95th percentile |
+|---|---|---|---|---|
+| Level 24, standing (84 draws) | blit commands | 58.9 | 4.3 % | 15.9 / 16.7 |
+| | batched | 60.0 | 0.0 % | 11.3 / 11.4 |
+| Level 24, running and firing (100 to 150 draws) | blit commands | 44.2 | 37.7 % | 18.1 / 27.3 |
+| | batched | 56.1 | 3.1 % | 10.4 / 12.5 |
+
+Open: about 28 batches a frame remain, one before nearly every pass. Holding the uploads that arrive before a pass begins, as the fast path holds those inside one, and carrying the ordered copies past passes that do not read them would leave a few batches a frame.
+
+### Picture sharpness
+
+Current. Three things softened the picture: the scene drawn at 640x360 (`DM_BROFORCE_HALF_SCENE=1`), a drawable capped at 1280 pixels across, and the system's bilinear enlargement of that drawable to the 2160 pixel wide screen. The preset now sets `DM_BROFORCE_WIDTH=0` (a drawable at the screen's own resolution) and `DM_PRESENT_FILTER=sharp` ([sharp bilinear](../../../docs/reference/rendering.md#sharp-bilinear-for-an-enlarged-picture)); with both, 60 frames a second held in the same runs. To compare, set `DM_PRESENT_FILTER=linear` or `DM_BROFORCE_WIDTH=1280` in `Documents/env.txt`.
+
+The scene stays at half size in the preset. At full size (`DM_BROFORCE_HALF_SCENE=0`) the GPU time per frame is about 15 ms with batched copies, and the frame rate was 45.7 running and firing and 51.5 standing. The game's own threads set the pace there: the GPU was idle 16 % of the time, nothing waited for it, the main thread used 54 % of a core against 37 % at half size, and the processor's mean clock fell from 1.93 to 1.4 to 1.6 GHz while the thermal state stayed nominal. Open: the cause of the lower clock is not established.
+
+Full screen without cropping: not done. The game does not ask for the default display resolution (`nn::oe::GetDefaultDisplayResolution` is never called, in handheld or console mode) and renders 1280x720 or 1920x1080 by the operation mode, so a 4:3 picture needs a change inside the game, where Unity or the game's own code sets the resolution. The metadata has `SetResolution`, `screenAspectRatio` and `ResizeForAspectRatio`. Until then the launcher's Picture setting (Fill) covers the screen by cropping the sides.
+
+### Device measurements
+
+With upload tracing enabled, look for `[bf-pass] reuse=1 queue=64 storeUnwritten=… inPassClear=…` at startup. Every 300 frames, `windowPasses` counts constrained passes, `windowSplits` counts exits for changed scissors, `windowClears` counts in-pass partial clears, `storesSkipped` and `storeSkippedMB` count attachments not written back, and `inPassClears` counts full clears kept in their pass. The `[bf-ends]` line names what closed the window's passes: the ten busiest `rp_end()` call sites (`L<line>` in `nvn_mtl_legacy.inc`, `u<line>` in `nvn_legacy_upload.inc`) and, for the fast path's own boundary, the command that forced it. A pass dump (`DM_NVN_PASSDUMP_EVERY`) carries the same call site per pass as a `w` line. With the larger queue enabled, `over32` counts uploads accepted beyond the original limit and `peakQueue` reports the highest occupancy. Compare `queueFull` rejections, passes per frame, GPU time and FPS at similar draw counts. A skipped assignment or additional queued upload does not necessarily save a pass.
+
+The front end can cap the on-device Metal drawable (`DM_BROFORCE_WIDTH`, 1280 when unset); the preset sets `0`, the display's own resolution, see [Picture sharpness](#picture-sharpness). UIKit controls keep their native resolution. For the original renderer and display resolution together, set `DM_BROFORCE_FAST=0`. Fully quit and relaunch after a change. Remove the override to restore the bundled preset.
 
 Compare the same active level with the same controller and display settings. In `Documents/log.txt`, compare the `timing up to frame` and `on-screen up to frame` lines over matching runs. Check GPU and frame-time p50 and p95 against 16.67 ms. The `[broforce]` counters report totals over the preceding frame span. `forwarded` counts draws using upload sources. `held` counts deferred copies. `fallback` counts indexed draws that required a pass boundary. Check for missing sprites or incorrect colors, especially during explosions.
 

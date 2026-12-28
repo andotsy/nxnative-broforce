@@ -1,3 +1,6 @@
+// rp_end() call sites in this file are reported as negative line numbers (bf_end_note).
+#undef rp_end
+#define rp_end() rp_end_(-__LINE__)
 // Legacy Metal adaptation of seedds/nxnative 9164462 (indexed uploads)
 // and the redundant-target rule in c7e3d5c. The older backend has no
 // Metal 4 resource barriers. Keep its encoder fences and defer only reads
@@ -169,6 +172,9 @@ static void bf_trace_report(uint64_t frame) {
              r->now.index,r->now.vertex,r->now.vertexRange,r->now.uniform,r->now.other,
              r->next.index,r->next.indexRange,r->next.vertex,r->next.vertexRange,r->next.uniform,r->next.other,r->expired,r->overflow);
     }
+    if (g_copy_batch > 0) { MLOG("[copy-batch] frame=%llu batches=%llu dispatches=%llu copies=%llu bytes=%llu closedByOverlap=%llu notWordAligned=%llu belowThreshold=%llu",
+             (unsigned long long)frame,(unsigned long long)g_bcb_stat.batches,(unsigned long long)g_bcb_stat.dispatches,(unsigned long long)g_bcb_stat.copies,(unsigned long long)g_bcb_stat.bytes,
+             (unsigned long long)g_bcb_stat.conflicts,(unsigned long long)g_bcb_stat.unaligned,(unsigned long long)g_bcb_stat.small); memset(&g_bcb_stat,0,sizeof g_bcb_stat); }
     MLOG("[bf-upload] frame=%llu copies=%u rejected=%u held=%u accounted=%u",
          (unsigned long long)frame,bf_counts.copies,total,bf_counts.held,total+bf_counts.held == bf_counts.copies);
     MLOG("[bf-defer] frame=%llu enabled=%d lateHeld=%u lateMatched=%u lateFlushed=%u "
@@ -177,7 +183,7 @@ static void bf_trace_report(uint64_t frame) {
          (unsigned long long)frame,bf_defer_geometry,bf_counts.late_held,bf_counts.late_matched,
          bf_counts.late_flushed,bf_counts.late_draws,bf_counts.late_vertex,bf_counts.late_index,
          bf_counts.same_pass,bf_counts.skipped,bf_counts.nonindexed,bf_counts.blocked_copy,
-         bf_counts.boundary,__builtin_popcount(bf_unresolved));
+         bf_counts.boundary,__builtin_popcountll(bf_unresolved));
     for (unsigned k=1; k<BF_reason_count; ++k)
         if (bf_fallbacks[k]) MLOG("[bf-fallback] frame=%llu reason=%s count=%u",
                 (unsigned long long)frame,bf_labels[k],bf_fallbacks[k]);
@@ -241,7 +247,7 @@ static bf_reason bf_source_block(uint64_t a, uint64_t n, int index_scan) {
 static bf_reason bf_attempt(uint64_t src, uint64_t dst, uint64_t n) {
     bf_reason reason = bf_join_block();
     if (reason) return reason;
-    if (bf_pending >= 32) return BF_queueFull;
+    if (bf_pending >= bf_queue_limit()) return BF_queueFull;
     if (!n) return BF_empty;
     if (n > 65536) return BF_large;
     if (src & 3) return BF_unalignedSrc;
@@ -275,12 +281,16 @@ static bf_reason bf_attempt(uint64_t src, uint64_t dst, uint64_t n) {
     if (!mtl_addr(dst,n,&to,&offset)) return BF_dstMap;
     if (!bf_can_join()) return BF_passChanged;
     if (late) {
-        bf_unresolved |= UINT32_C(1) << bf_pending;
+        bf_unresolved |= UINT64_C(1) << bf_pending;
         bf_counts.late_held++;
     }
     pend_add(dst,n);
     bf_queue[bf_pending++] = (bf_upload){src,dst,n,so,offset,(__bridge id<MTLBuffer>)from,(__bridge id<MTLBuffer>)to};
     bf_counts.held++;
+    if (bf_trace_uploads && bf_wide_queue) {
+        if (bf_pending > bf_pass_stats.peak_queue) bf_pass_stats.peak_queue = bf_pending;
+        bf_pass_stats.over32 += bf_pending > BF_QUEUE_BASE;
+    }
     return BF_ok;
 }
 static int bf_try_upload(uint64_t src, uint64_t dst, uint64_t n) {
@@ -334,7 +344,7 @@ static const bf_upload *bf_stream_prefix(NVNbufferRange v, uint64_t *available) 
 typedef struct {
     NVNbufferRange vertex[16];
     unsigned mask;
-    uint32_t vertices, indices;
+    uint64_t vertices, indices;
 } bf_inputs_t;
 static bf_reason bf_inputs(p_draw_idx *d, bf_inputs_t *out) {
     if (d->ind || d->mdi_cnt || d->prim != NVN_DRAW_PRIMITIVE_TRIANGLES || d->count <= 0 ||
@@ -350,7 +360,7 @@ static bf_reason bf_inputs(p_draw_idx *d, bf_inputs_t *out) {
     if (c) {
         if (d->ibuf < c->dst || bytes > c->size-(d->ibuf-c->dst)) return BF_indexRange;
         d->ibuf = c->src + (d->ibuf-c->dst);
-        out->indices = UINT32_C(1) << (c-bf_queue);
+        out->indices = UINT64_C(1) << (c-bf_queue);
     }
     const nvn_refl *rf = &pr->sh[0]->rf;
     uint64_t last = UINT64_MAX;
@@ -383,7 +393,7 @@ static bf_reason bf_inputs(p_draw_idx *d, bf_inputs_t *out) {
         stream.address = c->src + (stream.address-c->dst);
         out->vertex[st] = stream;
         out->mask |= 1u << st;
-        out->vertices |= UINT32_C(1) << (c-bf_queue);
+        out->vertices |= UINT64_C(1) << (c-bf_queue);
     }
     // An unrecognized upload (for example uniform data) must land in
     // memory before the draw. Do not infer use from a stale binding.
@@ -404,10 +414,10 @@ static void bf_draw_indexed(const p_draw_idx *d) {
         return;
     }
     uint64_t pass = g_stat_pass;
-    uint32_t late = bf_unresolved;
+    uint64_t late = bf_unresolved;
     int carried = bf_carried;
     bf_carried = 0;
-    bf_counts.late_matched += __builtin_popcount(late);
+    bf_counts.late_matched += __builtin_popcountll(late);
     bf_unresolved = 0;
     for (unsigned m = in.mask; m; m &= m-1) {
         int st = __builtin_ctz(m);
@@ -516,6 +526,22 @@ static void bf_boundary(unsigned op, const void *a, uint32_t size) {
         if (!bits || bits == NVN_BARRIER_INVALIDATE_TEXTURE_BIT || bf_keep_shader_barrier(bits)) return;
         break;
     }
+    case OP_CLEAR_DS:
+        // A crop-only depth/stencil clear already uses clear_ds_tri. Keep
+        // this in the window encoder only when no upload needs ordering.
+        if (bf_window_pass && !bf_pending && bf_can_join() && R.rt.depth &&
+            g_pass.hd && g_pass.hs && !g_rc_skip &&
+            !scissor_full(R.rt.depth,&R.rt.dview,R.rt.has_dview)) {
+            if (bf_trace_uploads) bf_pass_stats.window_clears++;
+            return;
+        }
+        // DM_BROFORCE_INPASS_CLEAR: the handler draws a full clear inside this pass (see OP_CLEAR_DS in mtl_exec),
+        // under the same conditions as there. Queued uploads stay queued: the clear reads none of them.
+        if (bf_inpass_clear && bf_can_join() && R.rt.depth && !g_rc_skip) {
+            const p_clear_ds *c = a;
+            if ((!c->depth_mask || g_pass.hd) && (!((unsigned)c->stencil_mask & 0xff) || g_pass.hs)) return;
+        }
+        break;
     case OP_SET_RT: if (bf_can_join() && rt_same(&R.rt,a)) return; break;
     case OP_DRAW: {
         p_draw tmp;
@@ -530,6 +556,15 @@ static void bf_boundary(unsigned op, const void *a, uint32_t size) {
         else bf_counts.boundary++;
     }
     bf_counts.ended++;
+    if (bf_trace_uploads) switch (op) {
+    case OP_SET_RT: bf_end_ops.set_rt++; break;
+    case OP_DRAW: bf_end_ops.draw++; break;
+    case OP_UPDATE_UB: bf_end_ops.update_ub++; break;
+    case OP_BARRIER: bf_end_ops.barrier++; break;
+    case OP_CLEAR_COLOR: case OP_CLEAR_DS: bf_end_ops.clear++; break;
+    case OP_END: bf_end_ops.end++; break;
+    default: bf_end_ops.other++; bf_end_ops.other_op = op; break;
+    }
     rp_end();
 }
 static void bf_report(void) {
@@ -544,6 +579,32 @@ static void bf_report(void) {
          bf_counts.same_rt,bf_counts.invalidate,bf_counts.ended,bf_counts.coalesced,
          bf_counts.active,bf_counts.candidate,bf_counts.source_busy,bf_counts.boundaries,bf_counts.barrier_bits);
     if (bf_trace_uploads) bf_trace_report(frame);
+    if (bf_trace_uploads) {
+        MLOG("[bf-pass] frame=%llu windowPasses=%u windowSplits=%u windowClears=%u over32=%u peakQueue=%u "
+             "storesSkipped=%u storeSkippedMB=%.1f inPassClears=%u",
+             (unsigned long long)frame,bf_pass_stats.window_passes,bf_pass_stats.window_splits,
+             bf_pass_stats.window_clears,bf_pass_stats.over32,bf_pass_stats.peak_queue,
+             bf_pass_stats.stores_skipped,bf_pass_stats.store_bytes_skipped/1048576.0,bf_pass_stats.inpass_clears);
+        memset(&bf_pass_stats,0,sizeof bf_pass_stats);
+        // The ten busiest rp_end() call sites of the window: L<line> in nvn_mtl_legacy.inc, u<line> in this file.
+        char sites[320]; size_t o = 0; unsigned total = bf_end_other;
+        for (int i = 0; i < BF_END_SITES && bf_end_sites[i].line; i++) total += bf_end_sites[i].n;
+        sites[0] = 0;
+        for (int k = 0; k < 10 && o < sizeof sites; k++) {
+            int best = -1;
+            for (int i = 0; i < BF_END_SITES && bf_end_sites[i].line; i++)
+                if (bf_end_sites[i].n && (best < 0 || bf_end_sites[i].n > bf_end_sites[best].n)) best = i;
+            if (best < 0) break;
+            int line = bf_end_sites[best].line;
+            int w = snprintf(sites+o,sizeof sites-o," %s%d=%u",line < 0 ? "u" : "L",line < 0 ? -line : line,bf_end_sites[best].n);
+            if (w < 0) break;
+            o += (size_t)w; bf_end_sites[best].n = 0;
+        }
+        MLOG("[bf-ends] frame=%llu passEnds=%u sites:%s | boundary setRT=%u draw=%u updateUB=%u barrier=%u clear=%u end=%u other=%u otherOp=%u",
+             (unsigned long long)frame,total,sites,bf_end_ops.set_rt,bf_end_ops.draw,bf_end_ops.update_ub,
+             bf_end_ops.barrier,bf_end_ops.clear,bf_end_ops.end,bf_end_ops.other,bf_end_ops.other_op);
+        memset(bf_end_sites,0,sizeof bf_end_sites); bf_end_other = 0; memset(&bf_end_ops,0,sizeof bf_end_ops);
+    }
     if (bf_trace_uploads && bf_half_scene) {
         MLOG("[bf-scene] frame=%llu scaledPasses=%u scaledDraws=%u depth=%u native720=%u transfers=%u",
              (unsigned long long)frame, bf_scene.passes, bf_scene.draws, bf_scene.depth,
@@ -553,3 +614,5 @@ static void bf_report(void) {
     start = frame;
     memset(&bf_counts,0,sizeof bf_counts);
 }
+#undef rp_end
+#define rp_end() rp_end_(__LINE__)
