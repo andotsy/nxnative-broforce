@@ -17,7 +17,44 @@ static void copy(uint64_t src, uint64_t dst, uint64_t n) {
     record(OP_COPY_B2B, (uint64_t[]){src, dst, n}, 24);
 }
 
+// Paced classic presents (DM_PRESENT_MINDUR=2): the arithmetic alone, without a display.
+static void slot_checks(void) {
+    const double T = 1.0 / 60, A = 0.001, C = 0.0017; double e, w;
+    slot_state s = {.after = A, .cut = C};
+    assert(pace_gate(&s, 5.0, T, &e) == 0 && e == 0 && s.fallback == 1);          // no present shown yet: no grid, issue at once
+    slot_shown(&s, 10.0, 0, T); assert(s.anchor == 10.0 && s.T == T);
+    assert(pace_gate(&s, 10.0013, T, &e) == 0 && fabs(e - (10.0 + T)) < 1e-9);      // finished just after a refresh, inside the window: issued at once, for the next refresh
+    w = pace_gate(&s, 10.009, T, &e);                                               // the next one waits for that refresh and is shown at the one after
+    assert(fabs(w - (10.0 + T + A)) < 1e-9 && fabs(e - (10.0 + 2 * T)) < 1e-9);
+    slot_state z = {.after = A, .cut = C}; slot_shown(&z, 10.0, 0, T);                // finished right at a refresh: held until the window opens, for the next refresh
+    w = pace_gate(&z, 10.0002, T, &e); assert(fabs(w - (10.0 + A)) < 1e-9 && fabs(e - (10.0 + T)) < 1e-9);
+    slot_state b = {.after = A, .cut = C}; slot_shown(&b, 10.0, 0, T);                          // finished after the cut, nothing ahead of it: waits for the next refresh all the same
+    w = pace_gate(&b, 10.005, T, &e); assert(fabs(w - (10.0 + T + A)) < 1e-9 && fabs(e - (10.0 + 2 * T)) < 1e-9);
+    double before = b.last; b.last = 0;                                             // its wake comes in time: issued, for the same refresh
+    assert(pace_gate(&b, 10.0 + T + 0.00101, T, &e) == 0 && fabs(e - before) < 1e-9);
+    b.last = 0; w = pace_gate(&b, 10.0 + T + 0.004, T, &e);                          // its wake comes after the cut: it takes the next refresh
+    assert(fabs(w - (10.0 + 2 * T + A)) < 1e-9 && fabs(e - (10.0 + 3 * T)) < 1e-9);
+    slot_state c = {.after = A, .cut = C}; slot_shown(&c, 10.0, 0, T);                          // frames about a refresh apart, never exactly: consecutive refreshes
+    double now[] = {10.005, 10.0215, 10.0390, 10.0545, 10.0725}, prev = 0;
+    for (int i = 0; i < 5; i++) { w = pace_gate(&c, now[i], T, &e); assert(w > now[i] && fabs(w - (e - T + A)) < 1e-9); if (i) assert(fabs(e - prev - T) < 1e-9); prev = e; }
+    w = pace_gate(&c, 10.205, T, &e); assert(fabs(e - (10.0 + 14 * T)) < 1e-9);     // a late one takes the first refresh it can
+    w = pace_gate(&c, 10.206, T, &e); assert(fabs(e - (10.0 + 15 * T)) < 1e-9 && fabs(w - (e - T + A)) < 1e-9);   // and the one behind it the next
+    c.last = 10.207 + 10 * T; pace_gate(&c, 10.207, T, &e); assert(e < 10.207 + 2 * T);   // a refresh further ahead than a swap chain holds is not continued
+    assert(pace_gate(&c, 11.5, T, &e) == 0 && e == 0 && c.last == 0);               // nothing shown for over a second: no grid
+    slot_state h = {.after = A, .cut = C}; slot_shown(&h, 20.0, 0, T);                          // a game that holds each frame for two refreshes
+    assert(pace_gate(&h, 20.0013, 2 * T, &e) == 0); prev = e;
+    w = pace_gate(&h, 20.021, 2 * T, &e); assert(fabs(e - prev - 2 * T) < 1e-9 && fabs(w - (e - T + A)) < 1e-9);
+    slot_state r = {.after = A, .cut = C}; slot_shown(&r, 30.0, 0, T);                          // the period follows the times presents were shown at
+    for (int i = 1; i <= 400; i++) slot_shown(&r, 30.0 + i * 0.0166563, 0, T);
+    assert(fabs(r.T - 0.0166563) < 2e-7);
+    slot_shown(&r, r.anchor + 20 * r.T, 0, T); assert(r.T == T);                     // a long gap: back to the display's own period
+    slot_shown(&r, r.anchor + 1.3 * r.T, 0, T); assert(r.T == T);                    // an interval off the grid does not move it
+    slot_shown(&r, 50.0, 50.0, T); slot_shown(&r, 50.0 + T, 50.0, T); slot_shown(&r, 50.0 + 2 * T, 50.0 + 3 * T, T); slot_shown(&r, -1, 50.0, T);
+    assert(r.on == 1 && r.later == 1 && r.early == 1 && r.never == 1 && r.anchor == 50.0 + 2 * T);
+    printf("Paced presents: one refresh for each\n");
+}
 int main(void) { @autoreleasepool {
+    slot_checks();
     mtl_init(); record(OP_END,NULL,0); mtl_exec(commands); used = 0;
     uint8_t *mem = mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     assert(mem != MAP_FAILED); mtl_pool_add(mem, 65536);
@@ -534,7 +571,8 @@ int main(void) { @autoreleasepool {
         const char *sh=getenv("DM_BROFORCE_SCENE_HEIGHT");   // 360 unless set; the checks below hold for any size whose edges fall on 4 guest pixels
         assert(bf_scene_h==(unsigned)(half&&sh?atoi(sh):360) && bf_scene_w==bf_scene_h*bf_guest_w/bf_guest_h);
         assert(surface.width==(half?bf_scene_w:(unsigned)W) && surface.height==(half?bf_scene_h:(unsigned)H));
-        assert(depth.width==(unsigned)W && depth.height==(unsigned)H);
+        // The depth-stencil texture keeps its full size, or takes the scene's under DM_BROFORCE_SCENE_TARGETS=all
+        assert(depth.width==(half&&bf_scene_all?bf_scene_w:(unsigned)W) && depth.height==(half&&bf_scene_all?bf_scene_h:(unsigned)H));
         assert(depth.pixelFormat==MTLPixelFormatDepth32Float_Stencil8);
         assert(bf_scaled(&color,surface)==half);
         uint8_t px[64];
@@ -585,6 +623,25 @@ int main(void) { @autoreleasepool {
         }
         printf("Scene %lux%lu: scissor, color, depth and all copies passed\n",
             (unsigned long)surface.width,(unsigned long)surface.height);
+        // The scene's depth-stencil texture cleared in a pass of its own, with no color target, as the game
+        // does twice a frame: the clear lands whichever size the texture has, and a second one restores it.
+        for (int step=1;step<3;step++) {
+            mtl_sub_begin(); state_reset(); used=0;
+            R.rt=(p_set_rt){.n=0,.depth=&z}; R.has_rt=1; R.clear_d=R.clear_s=1;
+            R.cd=step==1?.75:.25; R.cs=step==1?9:37;
+            rp_flush();
+            record(OP_END,NULL,0); mtl_exec(commands);
+            assert(mtl_wait(mtl_sub_commit(),5000000000ull) && !mtl_last_commit_error());
+            cb=q_cb(); bl=[cb blitCommandEncoder];
+            for (int plane=0;plane<2;plane++)
+                [bl copyFromTexture:depth sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(10,10,0)
+                    sourceSize:MTLSizeMake(1,1,1) toBuffer:ds destinationOffset:plane*256
+                    destinationBytesPerRow:256 destinationBytesPerImage:256
+                    options:plane?MTLBlitOptionStencilFromDepthStencil:MTLBlitOptionDepthFromDepthStencil];
+            [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            assert(!cb.error && *(float *)ds.contents==(step==1?.75f:.25f) && ((uint8_t *)ds.contents)[256]==(step==1?9:37));
+        }
+        printf("Scene depth %lux%lu cleared in a pass of its own\n",(unsigned long)depth.width,(unsigned long)depth.height);
         // A full clear must cover the backing store. The middle draw uses
         // only the visible crop, then the last one goes outside it. A picture
         // as large as the window texture (console mode at 16:9) has no crop.

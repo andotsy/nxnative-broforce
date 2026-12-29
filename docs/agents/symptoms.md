@@ -448,6 +448,9 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 - the submit thread's CPU samples dominated by `mtl_addr` / `mtl_gpu_addr` (vertex buffers in `draw`, uniform buffers in `encode_args`). → [Address to memory pool lookups by binary search](../reference/frame-rate.md#address-to-memory-pool-lookups-by-binary-search)
 - gameplay has low CPU clocks, large render submission wall time compared with thread CPU time, and default QoS (`0x15`) on the main guest thread while workers report user-interactive (`0x21`). → [Main guest thread keeps inherited default QoS](../reference/frame-rate.md#main-guest-thread-keeps-inherited-default-qos)
 - stalls of 30–60 ms about once a second, at 30 fps and at 60 (99th percentile 63–127 ms); the main thread waits 20–34 ms for the render thread once a second. → [Time-constraint computation declared below the thread's peaks](../reference/frame-rate.md#time-constraint-computation-declared-below-the-threads-peaks)
+- the log reports 58 to 60 frames a second on the classic present path, yet motion judders; presents share a refresh or are never shown. → [Classic presents sharing a refresh](../reference/frame-rate.md#classic-presents-sharing-a-refresh)
+- GPU time per frame is the same in calm and busy scenes, or a GPU saving is gone in a later run. → [GPU time per frame does not measure headroom (GPU clock states)](../reference/frame-rate.md#gpu-time-per-frame-does-not-measure-headroom-gpu-clock-states)
+- Within a frame, GPU time per pass barely follows what the pass draws on an A10; a clear-only pass on a large depth-stencil texture takes 0.5 ms. → [A render pass costs by the size of its attachments (A10)](../reference/frame-rate.md#a-render-pass-costs-by-the-size-of-its-attachments-a10)
 
 ## NVN objects
 

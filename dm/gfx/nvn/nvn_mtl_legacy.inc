@@ -150,7 +150,9 @@ static int g_link_owns_layer, g_classic_pending;
 // Default 2: same level, same 15.5 ms of GPU work, alternated every 180 frames
 // in one run: 50.8 -> 59.6 frames a second, frames over 20 ms 59% -> 1%, present call to screen 76 -> 42 ms (modes 1 and 2 within noise of each other; 2 holds less latency).
 int g_dm_present_ordered = 2;
-int g_dm_present_mindur = 1;   // DM_PRESENT_MINDUR=0: classic presents use -present, not -presentAfterMinimumDuration: (for measurement)
+// g_dm_present_mindur (DM_PRESENT_MINDUR, classic path only): how a present is handed to the screen. 0 = -present (for measurement); 1 = -presentAfterMinimumDuration:;
+// 2 = -present once the blit has finished, one after each refresh (see pace_gate).
+int g_dm_present_mindur = 1;
 static uint64_t g_pq_committed;   // under g_pq_mu: the highest ticket whose blit has been committed to the GPU queue
 
 int g_dm_present_link;   // Present pacing mode (runtime value of DM_PRESENT_LINK, modified directly during same-process alternating measurement): 0 = acquire the drawable itself; 1 = display link at 60 Hz; 2 = display link at 120 Hz, the game presents a frame every other display-link tick
@@ -877,6 +879,13 @@ static unsigned bf_scene_w = 640, bf_scene_h = 360;
 // the game's bilinear (encode_args). At 960x540 an art pixel on the art grid then covers 3, 3 and 2 pixels in turn, as it does when the scene is
 // drawn at full size; bilinear spreads every art-pixel edge over a pixel. Passes between scaled targets map texel to texel and keep the game's sampler.
 static int bf_scene_nearest;
+// DM_BROFORCE_SCENE_TARGETS=all: the picture-sized depth-stencil texture and single-channel target take the reduced size
+// as the RGBA8 color targets do (bf_scene_candidate). Otherwise the depth-stencil texture keeps its full size and the
+// passes that draw with it limit their render area, and the single-channel target is drawn at full size. On the A10 a
+// pass's GPU time followed the size of its attachments: in console mode the two passes that only clear the scene's
+// 1440x1080 depth-stencil texture took 0.52 and 0.62 ms and the two on the single-channel target 0.18 and 0.43 ms.
+// This saves GPU work, which the GPU's clock control turns into a lower clock; the frame rate in play did not change.
+static int bf_scene_all;
 static id<MTLSamplerState> bf_near_samp; static uint64_t bf_near_rid;
 static int bf_pass_reuse, bf_wide_queue, bf_window_pass;
 // Off unless set: DM_BROFORCE_STORE_UNWRITTEN (sd_finish) and DM_BROFORCE_INPASS_CLEAR (OP_CLEAR_DS). Plain ints,
@@ -941,8 +950,10 @@ static int bf_fast(void) {
         bf_scene_w = (bf_scene_h * bf_guest_w + bf_guest_h / 2) / bf_guest_h;
         const char *filter = getenv("DM_BROFORCE_SCENE_FILTER");
         bf_scene_nearest = bf_half_scene && filter && !strcmp(filter, "nearest");
+        const char *targets = getenv("DM_BROFORCE_SCENE_TARGETS");
+        bf_scene_all = bf_half_scene && targets && !strcmp(targets, "all");
         if (bf_trace_uploads) {
-            if (bf_half_scene) MLOG("[bf-scene] internal=%ux%u picture=%ux%u windowFilter=%s", bf_scene_w, bf_scene_h, bf_guest_w, bf_guest_h, bf_scene_nearest ? "nearest" : "game");
+            if (bf_half_scene) MLOG("[bf-scene] internal=%ux%u picture=%ux%u windowFilter=%s targets=%s", bf_scene_w, bf_scene_h, bf_guest_w, bf_guest_h, bf_scene_nearest ? "nearest" : "game", bf_scene_all ? "all" : "color");
             else MLOG("[bf-scene] internal=native output=unchanged");
         }
         const char *index_bytes = getenv("DM_BROFORCE_INDEX_BYTES");
@@ -1660,9 +1671,9 @@ void mtl_ub_present(double iv) {   // Called once per frame by the present threa
 // Registered runtime switches: name → address. Main-program symbols of an iOS release build are not in the dynamic symbol table and dlsym cannot find them (in the first real-device round all four categories were 「找不到全局变量」(global variable not found) and the whole round was wasted),
 // so a switch to be measured on a real device must have a line added here; on Mac / in unit tests unregistered ones are still looked up by symbol name.
 static int *ub_var(const char *nm) {
-    extern int g_bloom_q, g_dm_present_link, g_dm_present_ordered, g_dm_present_mindur;
+    extern int g_bloom_q, g_dm_present_link, g_dm_present_ordered, g_dm_present_mindur, g_pace_after_us, g_pace_cut_us;
     static const struct { const char *n; int *p; } t[] = { {"g_bloom_q", &g_bloom_q}, {"g_dm_present_link", &g_dm_present_link}, {"g_frz_on", &g_frz_on},
-        {"g_dm_present_ordered", &g_dm_present_ordered}, {"g_dm_present_mindur", &g_dm_present_mindur}, {"g_copy_batch", &g_copy_batch}, {"g_pass_fence", &g_pass_fence},
+        {"g_dm_present_ordered", &g_dm_present_ordered}, {"g_dm_present_mindur", &g_dm_present_mindur}, {"g_pace_after_us", &g_pace_after_us}, {"g_pace_cut_us", &g_pace_cut_us}, {"g_copy_batch", &g_copy_batch}, {"g_pass_fence", &g_pass_fence},
         {"bf_store_unwritten", &bf_store_unwritten}, {"bf_inpass_clear", &bf_inpass_clear}, {"bf_pass_reuse", &bf_pass_reuse}, {"bf_wide_queue", &bf_wide_queue},
         {"bf_scene_nearest", &bf_scene_nearest} };
     for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) if (!strcmp(nm, t[i].n)) return t[i].p;
@@ -2820,7 +2831,8 @@ static int bf_scene_candidate(const tex_t *t, MTLTextureDescriptor *d) {
            t->d.target == NVN_TEXTURE_TARGET_2D && t->d.levels == 1 &&
            t->d.samples <= 1 && t->d.depth <= 1 && !t->has_layout &&
            !(t->d.flags & ~NVN_TEXTURE_FLAGS_COMPRESSIBLE) &&
-           d.pixelFormat == MTLPixelFormatRGBA8Unorm &&
+           (d.pixelFormat == MTLPixelFormatRGBA8Unorm || (bf_scene_all && (d.pixelFormat == MTLPixelFormatR8Unorm ||
+               d.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 || d.pixelFormat == MTLPixelFormatDepth32Float))) &&
            d.storageMode == MTLStorageModePrivate && (d.usage & MTLTextureUsageRenderTarget);
 }
 static int bf_scaled(const tex_t *t, id<MTLTexture> mt) {
@@ -3270,6 +3282,7 @@ static void pg_end_render(void) { if (g_pg_open >= 0) { g_pg_pass[g_pg_open].dra
 //   frame  G fence   commit gpu_start gpu_end            a committed main command buffer (S: the early part of a split submit)
 //   ticket P frame   enqueue drawable commit gpu_start gpu_end   a present: handed over by the game, drawable taken, blit committed, blit on the GPU
 //   ticket D 0       presented                           when that present reached the screen (-1: never shown)
+//   ticket L 0       refresh issued ready                the refresh a paced present is expected at, when it was issued and when its blit was finished (DM_PRESENT_MINDUR=2)
 //   frame  A 0       enter exit                          nvnWindowAcquireTexture, with its waits for earlier presents
 //   0      T 0       cpu gpu                             the two clocks sampled together, for the pass rows' t0 / t1
 // Times are seconds on the CACurrentMediaTime base, which is what Metal reports GPU start and end in.
@@ -3855,8 +3868,11 @@ static id<MTLRenderCommandEncoder> rp_begin_ex_(int clear_only) {
             if (bf_trace_uploads) bf_pass_stats.window_passes++;
         }
         bf_half_pass = 0;
-        if (bf_half_scene && g_pass.tw == bf_scene_w && g_pass.th == bf_scene_h && R.rt.n &&
-            bf_scaled(R.rt.color[0],pd.colorAttachments[0].texture)) {
+        // A pass that attaches the reduced depth-stencil texture alone (no color target, or one this pass leaves out
+        // because it only lands clears) is a reduced pass too.
+        id<MTLTexture> c0 = pd.colorAttachments[0].texture;
+        if (bf_half_scene && g_pass.tw == bf_scene_w && g_pass.th == bf_scene_h &&
+            (c0 ? R.rt.n && bf_scaled(R.rt.color[0],c0) : R.rt.depth && bf_scaled(R.rt.depth,dt ? dt : stt))) {
             // Keep the combined depth/stencil allocation intact. Metal limits
             // tile work to the same area as the reduced color attachment.
             pd.renderTargetWidth = g_pass.tw;
@@ -3869,6 +3885,11 @@ static id<MTLRenderCommandEncoder> rp_begin_ex_(int clear_only) {
         } else if (bf_half_scene && bf_trace_uploads && g_pass.tw == bf_guest_w && g_pass.th == bf_guest_h) {
             bf_scene.full++;
         }
+        // A picture-sized color target that stayed at full size beside a reduced depth-stencil texture would be drawn in its
+        // top left corner alone: Metal takes the smallest attachment for the pass. No such pairing is known in the game.
+        if (bf_scene_all && c0 && R.rt.n && R.rt.color[0] && R.rt.depth && (dt || stt) && bf_scaled(R.rt.depth,dt ? dt : stt) &&
+            !bf_scaled(R.rt.color[0],c0))
+            RED_ONCE(85, "[bf-scene] a color target of %lux%lu is paired with the reduced depth-stencil texture", (unsigned long)c0.width, (unsigned long)c0.height);
         if (rt_range_on()) { g_pass.reg_gen = reg0; g_pass.ser_gen = ser0; }
         if (rt_range_on()) { g_pass.range_dirty=dirty0; g_pass.range_color=pd.colorAttachments[0].texture; g_pass.range_depth=pd.depthAttachment.texture; }
         g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;
@@ -9091,8 +9112,8 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
         // CPU reads use the original row stride, including odd-offset regions.
         if (level || layer0 || nz != 1 || r->zoffset || r->xoffset < 0 || r->yoffset < 0 ||
             r->width <= 0 || r->height <= 0 || r->width > (int)bf_guest_w-r->xoffset ||
-            r->height > (int)bf_guest_h-r->yoffset || bpb != 4) return;
-        NSUInteger pitch = mt.width * 4;
+            r->height > (int)bf_guest_h-r->yoffset || bpb < 1 || bpb > 4) return;
+        NSUInteger pitch = mt.width * bpb;
         id<MTLBuffer> tmp = [g_dev newBufferWithLength:pitch*mt.height options:MTLResourceStorageModeShared];
         if (!tmp) {
             for (int y=0; y<r->height; y++) memset(dst+y*row,0,wb);
@@ -9106,7 +9127,7 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
         for (int y=0; y<r->height; y++) {
             const uint8_t *src = (const uint8_t *)tmp.contents + ((NSUInteger)(r->yoffset+y)*bf_scene_h/bf_guest_h)*pitch;
             for (int x=0; x<r->width; x++)
-                memcpy(dst + y*row + x*4,src + ((NSUInteger)(r->xoffset+x)*bf_scene_w/bf_guest_w)*4,4);
+                memcpy(dst + y*row + x*bpb,src + ((NSUInteger)(r->xoffset+x)*bf_scene_w/bf_guest_w)*bpb,bpb);
         }
         return;
     }
@@ -10468,6 +10489,111 @@ static void classic_present_done(void) {
     pthread_cond_broadcast(&g_pq_cv);
     pthread_mutex_unlock(&g_pq_mu);
 }
+// ---------- A refresh of its own for every classic present (g_dm_present_mindur == 2) ----------
+// The system does not keep presents a refresh apart. A present is issued when its blit is scheduled, before the blit has run, and the game's frames come about
+// one refresh apart, never exactly; a present whose picture is not finished at its refresh is held over, and the one behind it then lands on the same refresh or
+// replaces it. On the iPad 7 in a Broforce fight (60 present calls a second) 3581 refreshes showed 2313 single frames, 395 pairs and 873 repeats, about 45 new
+// pictures a second, with 6 % of the presents never shown; -present alone, and -presentAtTime: with a refresh's own time, gave the same picture (a drawable given
+// a time is shown a refresh early in 58-67 % of the cases, and half of them a refresh late with the time 2 ms later).
+// What the system does keep to: a present of a finished picture issued between 0.7 and 2 ms after a refresh is on screen at the next refresh (1398 of 1400), and
+// one issued 4 ms or more after it at the refresh after that (2514 of 2606; between 2 and 3 ms either). Issued 0.3 ms after a refresh, 2 % still take that same
+// refresh and the present before them is never shown (129 of 6643). So here a present is issued only once its blit has finished on the GPU, and by a thread that
+// wakes g_pace_after_us after a refresh: one present after each refresh, each for the refresh that follows. A picture finished between that and g_pace_cut_us
+// after a refresh goes out at once; any other waits for the next refresh, and one more for every present still ahead of it.
+// The grid of refreshes comes from the times the system reports earlier presents were shown at; until one is known, and after a second without any, a present
+// is issued as soon as it is finished. A frame waits finished for up to a refresh; the swap chain's drawables, which it keeps until it is issued, bound how far
+// the game runs ahead.
+typedef struct {
+    double anchor, T;      // a refresh's host time (the newest present shown) and the refresh period
+    double last;           // the refresh the present before this one is to be shown at
+    double after, cut;     // a present issued between these two times after a refresh is shown at the next one
+    uint64_t on, early, later, never, fallback;   // since the last report: shown at their refresh, a refresh early, later, never, and presents without a grid
+} slot_state;
+int g_pace_after_us = 1300, g_pace_cut_us = 1900;   // inside the 0.7 to 2 ms that reach the next refresh; in a fight 1.0, 1.3 and 1.6 ms all put 99.7 % or more on their refresh
+static void slot_shown(slot_state *s, double shown, double slot, double nominal_T) {
+    if (s->T <= 0) s->T = nominal_T;
+    if (slot > 0) { if (shown <= 0) s->never++; else if (shown > slot + s->T * 0.5) s->later++; else if (shown < slot - s->T * 0.5) s->early++; else s->on++; }
+    if (shown <= 0 || shown <= s->anchor) return;
+    if (s->anchor > 0) {   // refine the period from presents up to eight refreshes apart
+        double k = floor((shown - s->anchor) / s->T + 0.5);
+        if (k >= 1 && k <= 8) { double t = (shown - s->anchor) / k; if (fabs(t - s->T) < s->T * 0.02) s->T += (t - s->T) * 0.05; }
+        else if (k > 8 && nominal_T > 0) s->T = nominal_T;
+    }
+    s->anchor = shown;
+}
+// When to issue a present that is finished at `now` and held for `period`: 0 = now, else the host time to wait for. *expect: the refresh it is then shown at.
+// Each call takes the refresh after s->last; a caller that asks again for the same present puts s->last back first.
+static double pace_gate(slot_state *s, double now, double period, double *expect) {
+    *expect = 0;
+    if (s->anchor <= 0 || s->T <= 0 || now - s->anchor > 1.0 || now < s->anchor - 1.0) { s->last = 0; s->fallback++; return 0; }
+    double T = s->T, hold = floor(period / T + 0.5); if (hold < 1) hold = 1;
+    double k = floor((now - s->anchor) / T);                              // the newest refresh is anchor + k T
+    double m = now - (s->anchor + k * T) <= s->cut ? k : k + 1;           // the refresh this present can be issued after
+    double target = s->anchor + (m + 1) * T;
+    if (s->last > 0) {                                                    // never less than its hold after the present before it
+        double next = s->anchor + floor((s->last + hold * T - s->anchor) / T + 0.5) * T;
+        if (next > target + T * 0.5 && next <= now + (hold + 3) * T) target = next;
+    }
+    s->last = target; *expect = target;
+    double issue = target - T + s->after;
+    return issue > now + 0.00002 ? issue : 0;
+}
+static os_unfair_lock g_slot_lock = OS_UNFAIR_LOCK_INIT;
+static slot_state g_slot;
+static void slot_report(uint64_t ticket) {   // under g_slot_lock, every 600 presents
+    if ((g_slot.on + g_slot.early + g_slot.later + g_slot.never + g_slot.fallback) < 600) return;
+    MLOG("[present] paced presents up to %llu: shown at their refresh %llu, a refresh early %llu, later %llu, never %llu, without a grid %llu; refresh %.4f ms",
+         (unsigned long long)ticket, (unsigned long long)g_slot.on, (unsigned long long)g_slot.early, (unsigned long long)g_slot.later, (unsigned long long)g_slot.never,
+         (unsigned long long)g_slot.fallback, g_slot.T * 1e3);
+    g_slot.on = g_slot.early = g_slot.later = g_slot.never = g_slot.fallback = 0;
+}
+static void classic_present_done(void);
+static _Atomic int g_present_discard;
+// The pacing thread: takes the finished presents in order, waits for each one's refresh and issues it. It has to wake within the cut after a refresh while
+// the game's own threads hold both cores, so it declares a deadline to the scheduler (0.3 ms of work within 1 ms, once a refresh).
+static pthread_mutex_t g_pace_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_pace_cv = PTHREAD_COND_INITIALIZER;
+static NSMutableArray *g_pace_items;   // under g_pace_mu: blocks, each issuing one present
+static void pace_present(id<CAMetalDrawable> dr, uint64_t ticket, double period, double *slot_at) {
+    static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
+    double ready = CACurrentMediaTime(), now = ready, expect = 0;
+    os_unfair_lock_lock(&g_slot_lock); double before = g_slot.last; os_unfair_lock_unlock(&g_slot_lock);
+    for (int turn = 0; turn < 4; turn++) {   // a wake that comes after the cut takes the next refresh
+        os_unfair_lock_lock(&g_slot_lock); g_slot.last = before; g_slot.after = g_pace_after_us * 1e-6; g_slot.cut = g_pace_cut_us * 1e-6; double issue = pace_gate(&g_slot, now, period, &expect); os_unfair_lock_unlock(&g_slot_lock);
+        if (issue <= now || atomic_load(&g_present_discard)) break;
+        mach_wait_until((uint64_t)(issue * 1e9 * tb.denom / tb.numer));
+        now = CACurrentMediaTime();
+    }
+    *slot_at = expect;
+    mtl_pg_event('L', ticket, 0, expect, now, ready, 0, 0);
+    [dr present];
+    classic_present_done();
+}
+static void *pace_main(void *arg) {
+    (void)arg; pthread_setname_np("nvn-pace");
+    mach_timebase_info_data_t tb; mach_timebase_info(&tb);
+    thread_time_constraint_policy_data_t pol = {.period = (uint32_t)(16666667ull * tb.denom / tb.numer), .computation = (uint32_t)(300000ull * tb.denom / tb.numer),
+        .constraint = (uint32_t)(1000000ull * tb.denom / tb.numer), .preemptible = 1};
+    kern_return_t kr = thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&pol, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    MLOG("[present] paced presents: issued %.1f to %.1f ms after a refresh, one each (DM_PRESENT_MINDUR=2); pacing thread deadline %s", g_pace_after_us / 1e3, g_pace_cut_us / 1e3, kr == KERN_SUCCESS ? "set" : "refused");
+    for (;;) {
+        pthread_mutex_lock(&g_pace_mu);
+        while (!g_pace_items.count) pthread_cond_wait(&g_pace_cv, &g_pace_mu);
+        void (^item)(void) = g_pace_items[0]; [g_pace_items removeObjectAtIndex:0];
+        pthread_mutex_unlock(&g_pace_mu);
+        @autoreleasepool { item(); }
+    }
+    return NULL;
+}
+static void pace_start(void) { pthread_t th; pthread_create(&th, NULL, pace_main, NULL); pthread_detach(th); }
+static void pace_queue(void (^item)(void)) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_mutex_lock(&g_pace_mu);
+    if (!g_pace_items) g_pace_items = [NSMutableArray new];
+    [g_pace_items addObject:[item copy]];
+    pthread_cond_signal(&g_pace_cv);
+    pthread_mutex_unlock(&g_pace_mu);
+    pthread_once(&once, pace_start);
+}
 static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t ticket, const int crop[4], id<CAMetalDrawable> supplied, double target_ts, double queued_at) {
     if (g_present_stall_ns) { struct timespec ts = {0, (long)g_present_stall_ns}; nanosleep(&ts, NULL); }
     g_present_n++;
@@ -10537,6 +10663,12 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
     id<MTLCommandBuffer> cb = [g_q commandBuffer];
     if (!present_encode_m4(cb, src, dr.texture, crop, alloc_i)) { return 0; }
     __block double pg_commit_at = 0;   // DM_NVN_PASSGPU timeline: when this blit was committed
+    __block double slot_at = 0;   // g_dm_present_mindur == 2: the refresh this present is expected at
+#if TARGET_OS_SIMULATOR
+    int paced = 0;
+#else
+    int paced = !supplied && period > 0 && g_dm_present_mindur == 2;   // issued once the blit has finished, by pace_present
+#endif
 
     NvPresentProbe *probe = ticket % 120 == 0 ? [NvPresentProbe new] : nil;
     if (probe) { probe->lock = (os_unfair_lock)OS_UNFAIR_LOCK_INIT; probe->ticket=ticket;probe->frame=frame;probe->queued=queued_at; }
@@ -10547,6 +10679,7 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
 #endif
         present_probe_note(probe,2,f.GPUStartTime,f.GPUEndTime);
         mtl_pg_event('P', ticket, frame, queued_at, pg_dr, pg_commit_at, f.GPUStartTime, f.GPUEndTime);
+        if (paced) pace_queue(^{ pace_present(dr, ticket, period, &slot_at); });
         pthread_mutex_lock(&g_pq_mu); if (ticket > g_pq_done) g_pq_done = ticket; g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
     }];
     pthread_mutex_lock(&g_pq_mu); g_pq_inflight++; pthread_mutex_unlock(&g_pq_mu);
@@ -10560,6 +10693,10 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
         if (tt > 0) atomic_fetch_add(&g_displayed_n, 1);
         g_pres[pn % PRING] = (pres_ent){pn, tt > 0 ? tt : -1};
         mtl_pg_event('D', pn, 0, tt > 0 ? tt : -1, 0, 0, 0, 0);
+        if (!supplied) {   // the classic path keeps the grid of refreshes whichever way it presents, so that a switch to slots finds it
+            static double nominal; if (nominal <= 0) { int hz = mtl_display_hz(); nominal = hz > 0 ? 1.0 / hz : 1.0 / 60; }
+            os_unfair_lock_lock(&g_slot_lock); slot_shown(&g_slot, tt > 0 ? tt : -1, slot_at, nominal); if (slot_at > 0) slot_report(pn); os_unfair_lock_unlock(&g_slot_lock);
+        }
         present_probe_note(probe,4,tt > 0 ? tt : -1,0);
     }];
 #endif
@@ -10573,6 +10710,7 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
 #if TARGET_OS_SIMULATOR
         [dr present];
 #else
+        if (paced) { present_probe_note(probe,1,scheduled_at,0); return; }
         if (!supplied && period > 0 && g_dm_present_mindur) [dr presentAfterMinimumDuration:period]; else [dr present];
 #endif
         present_probe_note(probe,1,scheduled_at,0);
@@ -10855,7 +10993,7 @@ void mtl_present_wait(uint64_t tk) {
 void mtl_present_order_wait(void) {
     static int read_env;
     if (!read_env) { read_env = 1; const char *e = getenv("DM_PRESENT_ORDERED"); g_dm_present_ordered = e ? atoi(e) : 2; if (g_dm_present_ordered < 0 || g_dm_present_ordered > 2) g_dm_present_ordered = 2;
-        const char *m = getenv("DM_PRESENT_MINDUR"); if (m && !atoi(m)) g_dm_present_mindur = 0;
+        const char *m = getenv("DM_PRESENT_MINDUR"); if (m && atoi(m) >= 0 && atoi(m) <= 2) g_dm_present_mindur = atoi(m);
         MLOG("[present] classic path: ordered presents %d (DM_PRESENT_ORDERED), minimum duration %d (DM_PRESENT_MINDUR)", g_dm_present_ordered, g_dm_present_mindur); }
     int mode = g_dm_present_ordered; if (mode <= 0) return;
     pthread_mutex_lock(&g_pq_mu);
