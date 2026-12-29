@@ -20,5 +20,11 @@ OBS = {'e6f75241a0b6a74f83d3e22e48e8e664': [
     (0x198b3b4, 38 | (16 << 8), '321d07e1', 'Release host ring at shutdown before descriptor deletion'),
     (0x198baf8, 38 | (17 << 8), '321d07e1', 'Release host ring on idle before descriptor deletion'),
     (0x198bb48, 38 | (18 << 8), '321d07e1', 'Release host ring on resize before descriptor deletion'),
+    # 39 = OBS_BROFORCE_DISPLAY (hle_broforce_display.c): the function at 0x1af9d80 returns the player's render size by
+    # operation and performance mode. Each gate sits on the instruction after a width is loaded.
+    (0x1af9da0, 39 | (1 << 8), '52805a16', 'Default and handheld render width 1280 in w23'),
+    (0x1af9e34, 39 | (2 << 8), '52808709', 'Console render width 1920 in w8, both modes checked'),
+    (0x1af9e50, 39 | (2 << 8), 'b9000288', 'Console render width 1920 in w8'),
 ]}
-BINDING=[dict(what='Broforce texture upload trace and null allocation fallback',now='build',goal='build',purpose='diagnostics',why='Unity upload ring and read request field offsets are specific to this build.')]
+BINDING=[dict(what='Broforce texture upload trace and null allocation fallback',now='build',goal='build',purpose='diagnostics',why='Unity upload ring and read request field offsets are specific to this build.'),
+         dict(what='Broforce picture in the screen\'s shape (DM_ASPECT)',now='build',goal='build',purpose='rendering',why='The function that returns the Unity player\'s render size is found by address in this build.')]

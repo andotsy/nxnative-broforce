@@ -117,7 +117,9 @@ enum { OBS_UE_MALLOC = 21,                                       // Unreal's FMa
        OBS_VIOLET_CAMERA = 33, OBS_VIOLET_HUD = 34,
        OBS_ARCEUS_TIMING = 35,
        OBS_ARCEUS_TASK_TRACE = 36,
-       OBS_UE_REGION = 37, OBS_BROFORCE_TEXTURE = 38, OBS_MAX = 39 };
+       OBS_UE_REGION = 37, OBS_BROFORCE_TEXTURE = 38,
+       OBS_BROFORCE_DISPLAY = 39,                                      // Broforce 1.1.3167: the render width Unity's player picks (hle_broforce_display.c)
+       OBS_MAX = 40 };
 
 // A gate number's bits from 8 up are a parameter for its callback (OBS_REGION_GOT: the register that holds the address). Callbacks read the registers; a write to x0–x29 takes
 // effect when the gate returns. Exact-build display callbacks may also adjust selected saved values; gate_frame.h describes scalar SIMD lanes.

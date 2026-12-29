@@ -210,6 +210,7 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Measured:** Broforce on the iPad 7 with a full-size scene, standing at a level's start: 53 to 57 frames a second without it, 59 to 60 with it. Leaving the policy again is not a fair comparison within one run: the thread then loses its QoS class too and runs at priority 31, which gave 45 to 47.
 - **Found on:** [Broforce](../../dm/games/010060A00B53C000/README.md#first-thread-priority) on the iPad 7 (iPadOS 15.5).
 - **Not checked:** other games with a render thread, devices with more cores, and the effect on power.
+- **Side effect:** the game's audio thread can then run too late to keep its queue filled: [The audio thread behind two time-constraint threads](audio.md#the-audio-thread-behind-two-time-constraint-threads).
 
 ### Long frames a test run makes itself
 

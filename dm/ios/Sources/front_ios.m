@@ -31,6 +31,7 @@ static void front_ios_notify_ask(void);
 static void front_ios_power_watch(void);
 static void front_ios_audio_watch(void);
 static UILabel *front_ios_fps_label(void);
+static int g_picture_px[2];   // the presented picture in pixels (front_picture_shape), 0 before the game's first present; main thread
 
 @interface DmGameView : UIView
 @property (nonatomic) CGFloat maxPixelWidth;   // 0: the screen's own pixels; a TV caps the drawable at 1920 across (tv_attach)
@@ -66,6 +67,17 @@ static UILabel *front_ios_fps_label(void);
         int cap = width ? atoi(width) : 1280;
         if (cap >= 640 && cap <= 4096) scale = MIN(scale, cap / self.bounds.size.width);
     }
+    // DM_BROFORCE_WIDTH=picture: as 0, the screen's own pixels, except where the view is a whole multiple of half the game's 1080-line
+    // picture (1440x1080 on a 2160x1620 screen: 1.5). There the drawable is the picture itself and the system enlarges it without
+    // smoothing. An art pixel is 4 pixels of that picture, so it comes out a whole number of screen pixels, all the same size.
+    BOOL exact = NO;
+    if (!self.maxPixelWidth && fast && atoi(fast) == 1 && width && !strcmp(width, "picture") && g_picture_px[1] == 1080 && self.bounds.size.width > 0) {
+        CGFloat kx = 2 * self.bounds.size.width * scale / g_picture_px[0], ky = 2 * self.bounds.size.height * scale / g_picture_px[1];
+        exact = kx >= 2 && fabs(kx - round(kx)) < 0.002 && fabs(ky - kx) < 0.002;
+    }
+    l.magnificationFilter = exact ? kCAFilterNearest : kCAFilterLinear;
+    { static int was = -1; if (was != exact) { was = exact; if (exact) LOG("front end: drawable %dx%d, the picture's own size; the system enlarges it %.1f times without smoothing (DM_BROFORCE_WIDTH=picture)", g_picture_px[0], g_picture_px[1], self.bounds.size.width * scale / g_picture_px[0]); } }
+    if (exact) { l.contentsScale = g_picture_px[0] / self.bounds.size.width; l.drawableSize = CGSizeMake(g_picture_px[0], g_picture_px[1]); return; }
 #endif
     l.contentsScale = scale;
     l.drawableSize = CGSizeMake(self.bounds.size.width * l.contentsScale, self.bounds.size.height * l.contentsScale);
@@ -269,9 +281,10 @@ void front_picture_shape(int w, int h) {   // front.h: the views take the presen
     if (w <= 0 || h <= 0) return;
     CGFloat a = (CGFloat)w / h;
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (a == g_picture_aspect) return;
+        g_picture_px[0] = w; g_picture_px[1] = h;
+        if (a == g_picture_aspect) { [g_root.game setNeedsLayout]; return; }   // the drawable may still depend on the size (DM_BROFORCE_WIDTH=picture)
         g_picture_aspect = a; LOG("front end: picture shape %dx%d, the game's view follows it", w, h);
-        [g_root.view setNeedsLayout]; if (g_tv) [g_tv.rootViewController.view setNeedsLayout];
+        [g_root.view setNeedsLayout]; [g_root.game setNeedsLayout]; if (g_tv) [g_tv.rootViewController.view setNeedsLayout];
     });
 }
 

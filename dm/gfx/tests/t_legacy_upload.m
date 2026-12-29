@@ -504,9 +504,12 @@ int main(void) { @autoreleasepool {
     if (getenv("DM_BROFORCE_HALF_SCENE")) {
         int half = bf_fast() && !strcmp(getenv("DM_BROFORCE_HALF_SCENE"),"1");
         assert(bf_half_scene == half);
+        // The game's picture: 1280x720, or DM_TEST_BF_PICTURE (the renderer's dm_broforce_picture without a host) where the Broforce path is on
+        const int W=(int)bf_guest_w, H=(int)bf_guest_h; unsigned tw=0, th=0;
+        if (bf_fast() && dm_broforce_picture(&tw,&th)) assert(W==(int)tw && H==(int)th); else assert(W==1280 && H==720);
         tex_t color = {.magic=MAGIC('T','E','X',0),.serial=931};
         color.d=(nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D,.format=NVN_FORMAT_RGBA8,
-            .flags=NVN_TEXTURE_FLAGS_COMPRESSIBLE,.width=1280,.height=720,.depth=1,.levels=1,.samples=1};
+            .flags=NVN_TEXTURE_FLAGS_COMPRESSIBLE,.width=W,.height=H,.depth=1,.levels=1,.samples=1};
         tex_t z=color; z.serial=932; z.d.format=NVN_FORMAT_DEPTH24_STENCIL8;
         tex_t out=color; out.serial=933; out.off=0x500000;
         mtl_tex_init(&color); mtl_tex_init(&z); mtl_tex_init(&out);
@@ -518,9 +521,9 @@ int main(void) { @autoreleasepool {
         state_op(OP_BIND_VATTR,&(p_bind_vattr){.n=1,.st={0x0a}});
         state_op(OP_BIND_VSTREAM,&(p_bind_vstream){.n=1,.st={{.stride=4}}});
         state_op(OP_BIND_VBUF1,&(p_bind_vbuf1){.addr=vb,.size=4096});
-        p_viewports vp={.n=1,.v={{0,0,1280,720,0,1}}};
+        p_viewports vp={.n=1,.v={{0,0,W,H,0,1}}};
         record(OP_VIEWPORTS,&vp,sizeof vp);
-        record(OP_SCISSOR,&(p_scissor){960,540,320,180},sizeof(p_scissor));
+        record(OP_SCISSOR,&(p_scissor){W*3/4,H*3/4,W/4,H/4},sizeof(p_scissor));
         p_draw_idx tri={.prim=4,.itype=1,.count=3,.instances=1,.ibuf=ib};
         record(OP_DRAW_IDX,&tri,sizeof tri);
         record(OP_SCISSOR,&(p_scissor){0,0,128,32},sizeof(p_scissor));
@@ -529,13 +532,13 @@ int main(void) { @autoreleasepool {
         assert(mtl_wait(mtl_sub_commit(),5000000000ull) && !mtl_last_commit_error());
         id<MTLTexture> surface=tex_mtl(&color), depth=tex_mtl(&z);
         const char *sh=getenv("DM_BROFORCE_SCENE_HEIGHT");   // 360 unless set; the checks below hold for any size whose edges fall on 4 guest pixels
-        assert(bf_scene_h==(unsigned)(half&&sh?atoi(sh):360) && bf_scene_w==bf_scene_h*16/9);
-        assert(surface.width==(half?bf_scene_w:1280) && surface.height==(half?bf_scene_h:720));
-        assert(depth.width==1280 && depth.height==720);
+        assert(bf_scene_h==(unsigned)(half&&sh?atoi(sh):360) && bf_scene_w==bf_scene_h*bf_guest_w/bf_guest_h);
+        assert(surface.width==(half?bf_scene_w:(unsigned)W) && surface.height==(half?bf_scene_h:(unsigned)H));
+        assert(depth.width==(unsigned)W && depth.height==(unsigned)H);
         assert(depth.pixelFormat==MTLPixelFormatDepth32Float_Stencil8);
         assert(bf_scaled(&color,surface)==half);
         uint8_t px[64];
-        NVNcopyRegion region={.xoffset=959,.yoffset=539,.width=3,.height=3,.depth=1};
+        NVNcopyRegion region={.xoffset=W*3/4-1,.yoffset=H*3/4-1,.width=3,.height=3,.depth=1};
         memset(px,0xcc,sizeof px); mtl_read_texels(&color,0,0,&region,px,16,48);
         assert(px[2]==255 && px[0]==0 && px[12]==0xcc && px[18]==255 && px[20]==255 && px[22]==0);
         region=(NVNcopyRegion){.width=2,.height=2,.depth=1};
@@ -550,7 +553,7 @@ int main(void) { @autoreleasepool {
                 options:plane?MTLBlitOptionStencilFromDepthStencil:MTLBlitOptionDepthFromDepthStencil];
         [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
         assert(!cb.error && *(float *)ds.contents==.25f && ((uint8_t *)ds.contents)[256]==37);
-        region=(NVNcopyRegion){.xoffset=1276,.yoffset=716,.width=4,.height=4,.depth=1};
+        region=(NVNcopyRegion){.xoffset=W-4,.yoffset=H-4,.width=4,.height=4,.depth=1};
         // A buffer upload to a corner, followed by texture and buffer copies.
         mtl_sub_begin(); used=0;
         memset(mem+40960,0x7a,64); memset(mem+41152,0,64);
@@ -563,14 +566,14 @@ int main(void) { @autoreleasepool {
         record(OP_END,NULL,0); mtl_exec(commands);
         assert(mtl_wait(mtl_sub_commit(),5000000000ull) && !mtl_last_commit_error());
         assert(!memcmp(mem+40960,mem+41152,64));
-        assert(tex_mtl(&out).width==1280); // first used as a copy destination
+        assert(tex_mtl(&out).width==(unsigned)W); // first used as a copy destination
         mtl_read_texels(&out,0,0,&region,px,16,64); assert(!memcmp(px,mem+40960,64));
-        region=(NVNcopyRegion){.xoffset=1270,.yoffset=710,.width=2,.height=2,.depth=1};
+        region=(NVNcopyRegion){.xoffset=W-10,.yoffset=H-10,.width=2,.height=2,.depth=1};
         mtl_read_texels(&color,0,0,&region,px,8,16); assert(px[0]==255 && !px[2]);
-        MTLScissorRect thin=bf_half_scissor((MTLScissorRect){1279,719,1,1});
+        MTLScissorRect thin=bf_half_scissor((MTLScissorRect){W-1,H-1,1,1});
         assert(thin.x==bf_scene_w-1 && thin.y==bf_scene_h-1 && thin.width==1 && thin.height==1);
         tex_t other=color;
-        other.d.width=1920; other.d.height=1080;
+        other.d.width=W/2; other.d.height=H/2;
         assert(!bf_scene_candidate(&other,tex_desc(&other,0)));
         other=color; other.d.flags|=NVN_TEXTURE_FLAGS_IMAGE;
         assert(!bf_scene_candidate(&other,tex_desc(&other,0)));
@@ -583,7 +586,9 @@ int main(void) { @autoreleasepool {
         printf("Scene %lux%lu: scissor, color, depth and all copies passed\n",
             (unsigned long)surface.width,(unsigned long)surface.height);
         // A full clear must cover the backing store. The middle draw uses
-        // only the visible crop, then the last one goes outside it.
+        // only the visible crop, then the last one goes outside it. A picture
+        // as large as the window texture (console mode at 16:9) has no crop.
+        if (W<1600) {
         tex_t window=color; window.serial=934; window.off=0x1000000;
         window.d.width=1920; window.d.height=1080; window.d.flags=NVN_TEXTURE_FLAGS_DISPLAY;
         tex_t wz=z; wz.serial=935; wz.off=0x2000000; wz.d.width=1920; wz.d.height=1080;
@@ -599,7 +604,7 @@ int main(void) { @autoreleasepool {
         state_op(OP_BIND_VBUF1,&(p_bind_vbuf1){.addr=vb,.size=4096});
         vp.v[0][2]=1920; vp.v[0][3]=1080;
         record(OP_VIEWPORTS,&vp,sizeof vp);
-        record(OP_SCISSOR,&(p_scissor){0,0,1280,720},sizeof(p_scissor));
+        record(OP_SCISSOR,&(p_scissor){0,0,W,H},sizeof(p_scissor));
         record(OP_DRAW_IDX,&tri,sizeof tri);
         record(OP_SET_RT,&win,sizeof win);
         record(OP_CLEAR_DS,&(p_clear_ds){.depth=.5,.depth_mask=1,.stencil=3,.stencil_mask=255},sizeof(p_clear_ds));
@@ -619,7 +624,7 @@ int main(void) { @autoreleasepool {
             // sample should have been touched by the in-pass clear.
             cb=q_cb(); bl=[cb blitCommandEncoder];
             for (int plane=0;plane<2;plane++)
-                [bl copyFromTexture:tex_mtl(&wz) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(1279,719,0)
+                [bl copyFromTexture:tex_mtl(&wz) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(W-1,H-1,0)
                     sourceSize:MTLSizeMake(2,1,1) toBuffer:ds destinationOffset:plane*256
                     destinationBytesPerRow:256 destinationBytesPerImage:256
                     options:plane?MTLBlitOptionStencilFromDepthStencil:MTLBlitOptionDepthFromDepthStencil];
@@ -627,15 +632,17 @@ int main(void) { @autoreleasepool {
             assert(!cb.error && ((float *)ds.contents)[0]==.5f && ((float *)ds.contents)[1]==1.f);
             assert(((uint8_t *)ds.contents)[256]==3 && ((uint8_t *)ds.contents)[257]==19);
         }
-        region=(NVNcopyRegion){.xoffset=1279,.yoffset=719,.width=2,.height=2,.depth=1};
-        mtl_read_texels(&window,0,0,&region,px,8,16);
-        assert(px[0]==255 && !px[2] && px[6]==255 && px[10]==255 && px[14]==255);
+        int below=H<1080;   // a 1080-line picture ends at the window texture's last row
+        region=(NVNcopyRegion){.xoffset=W-1,.yoffset=H-1,.width=2,.height=1+below,.depth=1};
+        mtl_read_texels(&window,0,0,&region,px,8,8+8*below);
+        assert(px[0]==255 && !px[2] && px[6]==255 && (!below || (px[10]==255 && px[14]==255)));
         region.xoffset=1600; region.yoffset=900;
         mtl_read_texels(&window,0,0,&region,px,8,16);
         assert(px[0]==255 && !px[2]);
         printf("Window crop, partial clear and wider scissor passed (reuse=%d)\n",bf_pass_reuse);
         if (bf_trace_uploads && bf_pass_reuse) { mtl_set_frame(2700); bf_report(); }
         state_reset(); mtl_tex_release(&window); mtl_tex_release(&wz);
+        }
         // A second pass on the scene targets with depth writes off. Depth and stencil are loaded and not written,
         // so they keep their content whether the store is skipped (DM_BROFORCE_STORE_UNWRITTEN) or not.
         mtl_sub_begin(); state_reset(); used=0;
@@ -644,10 +651,10 @@ int main(void) { @autoreleasepool {
         state_op(OP_BIND_VATTR,&(p_bind_vattr){.n=1,.st={0x0a}});
         state_op(OP_BIND_VSTREAM,&(p_bind_vstream){.n=1,.st={{.stride=4}}});
         state_op(OP_BIND_VBUF1,&(p_bind_vbuf1){.addr=vb,.size=4096});
-        vp.v[0][2]=1280; vp.v[0][3]=720;
+        vp.v[0][2]=W; vp.v[0][3]=H;
         S.ds.dw=0;   // as the game's copy-back passes: the default state leaves depth writes on, which counts as written
         record(OP_VIEWPORTS,&vp,sizeof vp);
-        record(OP_SCISSOR,&(p_scissor){0,0,1280,720},sizeof(p_scissor));
+        record(OP_SCISSOR,&(p_scissor){0,0,W,H},sizeof(p_scissor));
         record(OP_DRAW_IDX,&tri,sizeof tri);
         record(OP_END,NULL,0);
         unsigned stores=bf_pass_stats.stores_skipped;

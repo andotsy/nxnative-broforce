@@ -8,6 +8,10 @@
 #include <dispatch/dispatch.h>
 #include <stdatomic.h>
 #include <unistd.h>
+#include <math.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 
 enum { FMT_PCM16 = 2, STATE_STARTED = 0, STATE_STOPPED = 1, RATE = 48000 };
 enum { BK_NONE, BK_AU, BK_NULL };   // what is consuming an output's queue right now (aout.backend)
@@ -99,9 +103,48 @@ static void notify_release(aout *a) {
         dispatch_semaphore_signal(a->notify_sem);
 }
 
+// DM_RT_AUDIO=1: the thread that appends an output's blocks and the helper that signals its release event take the Mach
+// time-constraint policy. The game's audio thread (FMOD's mixer here) outranks its main thread on Horizon; on the host
+// every guest thread has one priority, and once the acquire thread and the first thread (DM_RT_MAIN) hold the
+// time-constraint policy the mixer runs only when both of them wait. Broforce on an iPad 7 (two cores), played through
+// busy scenes with DM_RT_MAIN=1: the four queued blocks (85 ms) ran out up to 134 times in 10 s (0.7 s of silence), and
+// never without DM_RT_MAIN. The feeder declares one block as its period and its measured CPU time per block as the
+// computation, as rt_comp_tick does for the acquire thread (hle_nvn.c).
+static int au_rt_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_RT_AUDIO"); v = e && !strcmp(e, "1"); if (v) LOG("audio: DM_RT_AUDIO=1: the thread that appends blocks and the release notifier take the time-constraint policy"); }
+    return v;
+}
+static int au_rt_set(double period_ms, double comp_ms, double constraint_ms) {
+    static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
+    double k = 1e6 * tb.denom / tb.numer;   // host time units per ms
+    thread_time_constraint_policy_data_t p = {.period = (uint32_t)(period_ms * k), .computation = (uint32_t)(comp_ms * k), .constraint = (uint32_t)(constraint_ms * k), .preemptible = 1};
+    return thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT) == KERN_SUCCESS;
+}
+static int au_dcmp(const void *x, const void *y) { double a = *(const double *)x, b = *(const double *)y; return a < b ? -1 : a > b; }
+// Called by the appending thread for each block: block_ms is the block's duration
+static void au_feeder_tick(int id, double block_ms) {
+    enum { N = 64 };
+    static _Thread_local struct { uint64_t last; double win[N], declared, period; int n, off; } f;
+    if (f.off || !au_rt_on() || !(block_ms >= 1 && block_ms <= 200)) return;
+    thread_basic_info_data_t bi; mach_msg_type_number_t bc = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(pthread_mach_thread_np(pthread_self()), THREAD_BASIC_INFO, (thread_info_t)&bi, &bc) != KERN_SUCCESS) return;
+    uint64_t c = ((uint64_t)bi.user_time.seconds + (uint64_t)bi.system_time.seconds) * 1000000000ull + ((uint64_t)bi.user_time.microseconds + (uint64_t)bi.system_time.microseconds) * 1000ull;
+    if (f.last) f.win[f.n++] = (double)(c - f.last) / 1e6;
+    f.last = c;
+    if (f.n < N && f.declared > 0 && f.period == block_ms) return;
+    double comp = f.declared > 0 ? f.declared : 2, cap = block_ms * 0.5;   // 2 ms until the first 64 blocks are measured
+    if (f.n >= N) { qsort(f.win, N, sizeof *f.win, au_dcmp); f.n = 0; comp = fmax(f.win[N * 9 / 10] * 1.25, f.win[N - 1] * 1.1); }
+    if (comp > cap) comp = cap; if (comp < 0.5) comp = 0.5;
+    if (f.declared > 0 && f.period == block_ms && comp <= f.declared * 1.15 && comp >= f.declared * 0.85) return;
+    if (!au_rt_set(block_ms, comp, block_ms)) { LOG("audio #%d DM_RT_AUDIO: thread_policy_set failed; the appending thread keeps its priority", id); f.off = 1; return; }
+    if (f.declared <= 0 || comp > f.declared * 1.5 || comp < f.declared * 0.67) LOG("audio #%d DM_RT_AUDIO: appending thread time-constraint policy (period %.2f ms, computation %.2f ms) set", id, block_ms, comp);
+    f.declared = comp; f.period = block_ms;
+}
 void dm_host_helper_qos(qos_class_t q);   // hle_thread.c: under DM_QOS_MAP a helper thread sets its own class instead of inheriting its creator's
 static void *event_notify(void *p) {
     aout *a = p; dm_host_helper_qos(QOS_CLASS_USER_INTERACTIVE);   // the game's audio thread waits on the release event it signals
+    if (au_rt_on() && !au_rt_set(0, 0.25, 2)) LOG("audio #%d DM_RT_AUDIO: thread_policy_set failed; the release notifier keeps its priority", a->id);   // aperiodic: it runs when a block is released
     for (;;) {
         dispatch_semaphore_wait(a->notify_sem, DISPATCH_TIME_FOREVER);
         if (atomic_exchange_explicit(&a->notify_pending, 0, memory_order_acq_rel) && a->event)
@@ -580,6 +623,7 @@ HLE_FORCE("_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBuff
             LOG("[RED] DM_AUDIO_DUMP cannot open %s", path[a->id]);
         if (df[a->id]) fwrite(b->ptr, 1, (size_t)b->size, df[a->id]);
       } }
+    if (b && b->size && a->ch > 0) au_feeder_tick(a->id, (double)b->size / (a->ch * 2.0) / RATE * 1000);
     pthread_mutex_lock(&a->m);
     uint32_t qt = atomic_load_explicit(&a->q_tail, memory_order_relaxed);
     uint32_t qh = atomic_load_explicit(&a->q_head, memory_order_acquire);

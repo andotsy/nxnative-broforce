@@ -392,6 +392,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 - `game called nn::diag abort: Result 0xe15` under `nn::codec::GetHardwareOpusDecoderManagerWorkBufferSize` (`sdk+0x323180`), the game's sound setup. → [SDK 21's hardware Opus decoder manager](../reference/audio.md#sdk-21s-hardware-opus-decoder-manager)
 - the light limiter crashed on a null state pointer (`ApplyLightLimiterEffect`, `sdk+0x228494`). → [At least one rendered frame between two updates](../reference/audio.md#at-least-one-rendered-frame-between-two-updates)
 - the sound runs about 50 times faster than the output; the loop runs 11,000 updates a second on one core. → [A sound driver that never waits on the renderer event](../reference/audio.md#a-sound-driver-that-never-waits-on-the-renderer-event)
+- the sound drops out in busy scenes while the picture holds its rate, with `DM_RT_MAIN=1`: tens or hundreds of underruns per 2000 device callbacks, none standing still. → [The audio thread behind two time-constraint threads](../reference/audio.md#the-audio-thread-behind-two-time-constraint-threads)
 
 ## Frame rate
 
@@ -704,6 +705,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 - read-only depth/stencil attachments are written back after every pass, and the periodic unwritten-store savings counter remains zero with the default configuration. → [Unwritten attachment stores without lookahead](../reference/rendering.md#unwritten-attachment-stores-without-lookahead)
 - portrait gameplay overlaps the touch controls, touch coordinates land outside the game picture, or a TV's picture renders at 4K again after a layout pass. → [iOS layouts: portrait, a half-folded Duo, iPad windows](../reference/rendering.md#ios-layouts-portrait-a-half-folded-duo-ipad-windows)
 - with *Picture shape* at 1.43:1 (`DM_SCREEN_ASPECT`) the game renders 1920x1344, but on an iPhone Duo in Fit (the default) the picture comes out smaller than the 16:9 one, with black bars on all four sides; it fills the screen only in Fill. On the Mac a click lands off the point under the pointer (it was mapped on a 16:9 rectangle of the window). → [The picture laid out in the shape the game presents](../reference/rendering.md#the-picture-laid-out-in-the-shape-the-game-presents)
+- black bars around a Unity game's 16:9 picture on a 4:3 screen; the game never asks for the default display resolution. → [A Unity game's picture in the screen's shape](../reference/rendering.md#a-unity-games-picture-in-the-screens-shape)
 
 ## Shaders
 
