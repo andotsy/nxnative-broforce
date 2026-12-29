@@ -25,6 +25,10 @@ OBS = {'e6f75241a0b6a74f83d3e22e48e8e664': [
     (0x1af9da0, 39 | (1 << 8), '52805a16', 'Default and handheld render width 1280 in w23'),
     (0x1af9e34, 39 | (2 << 8), '52808709', 'Console render width 1920 in w8, both modes checked'),
     (0x1af9e50, 39 | (2 << 8), 'b9000288', 'Console render width 1920 in w8'),
+    # Matrix4x4f::SetPerspective's entry, with the field of view in s0 and the aspect in s1. Nine callers build a
+    # perspective projection through it: the camera's own matrix (0x1a3e71c), its second cached one (0x1a462ac), the
+    # helper that takes the field of view and aspect from its caller (0x1a46330) and six outside the camera
+    (0x18a6130, 39 | (3 << 8), 'fc1c0fec', 'Perspective projection: field of view in s0, aspect in s1'),
 ]}
 BINDING=[dict(what='Broforce texture upload trace and null allocation fallback',now='build',goal='build',purpose='diagnostics',why='Unity upload ring and read request field offsets are specific to this build.'),
-         dict(what='Broforce picture in the screen\'s shape (DM_ASPECT)',now='build',goal='build',purpose='rendering',why='The function that returns the Unity player\'s render size is found by address in this build.')]
+         dict(what='Broforce picture in the screen\'s shape (DM_ASPECT)',now='build',goal='build',purpose='rendering',why='The function that returns the Unity player\'s render size and the camera\'s projection are found by address in this build.')]
