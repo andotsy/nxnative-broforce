@@ -555,6 +555,14 @@ uint32_t svc_thread_main_init(void) {
 
 static uint64_t g_main_yield_n, g_main_yield_ns;   // Written only by the guest main thread; the diagnostic line reads it on the same thread
 void dm_main_yield_stats(uint64_t *n, uint64_t *ns) { *n = g_main_yield_n; *ns = g_main_yield_ns; }
+// The guest's first thread as a Mach thread, or 0 when the caller is that thread or it is not known (DM_RT_MAIN, hle_nvn.c)
+uint32_t dm_guest_main_mport(void) {
+    uint32_t mp = 0;
+    pthread_mutex_lock(&G);
+    for (thr_t *t = g_all; t; t = t->all) if (t->handle == 0x1001) { if (!pthread_equal(t->pt, pthread_self())) mp = (uint32_t)t->mport; break; }
+    pthread_mutex_unlock(&G);
+    return mp;
+}
 uint32_t dm_guest_work_qos(unsigned *count) {
     uint32_t qos = QOS_CLASS_UNSPECIFIED; unsigned n = 0;
     pthread_mutex_lock(&G);

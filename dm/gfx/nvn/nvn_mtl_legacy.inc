@@ -864,6 +864,15 @@ static bfw_tracker bf_live;
 static int bf_index_bytes, bf_batch_updates;
 static void (*g_ui_rect_fn)(double *y, double *h);
 static int bf_half_scene, bf_half_pass;
+// The size eligible 1280x720 targets are rendered at while bf_half_scene is on: 640x360, or DM_BROFORCE_SCENE_HEIGHT lines at 16:9
+// (a multiple of 90 from 180 to 630). The game's art is 480x270, 2.67 pixels per art pixel at 1280x720: 960x540 gives an art pixel
+// 2x2 pixels where 640x360 gives an uneven 1.33, for 56 % of the full-size pixels.
+static unsigned bf_scene_w = 640, bf_scene_h = 360;
+// DM_BROFORCE_SCENE_FILTER=nearest: the window's pass, which enlarges the scaled scene to 1280x720, samples it with nearest filtering in place of
+// the game's bilinear (encode_args). At 960x540 an art pixel on the art grid then covers 3, 3 and 2 pixels in turn, as it does when the scene is
+// drawn at full size; bilinear spreads every art-pixel edge over a pixel. Passes between scaled targets map texel to texel and keep the game's sampler.
+static int bf_scene_nearest;
+static id<MTLSamplerState> bf_near_samp; static uint64_t bf_near_rid;
 static int bf_pass_reuse, bf_wide_queue, bf_window_pass;
 // Off unless set: DM_BROFORCE_STORE_UNWRITTEN (sd_finish) and DM_BROFORCE_INPASS_CLEAR (OP_CLEAR_DS). Plain ints,
 // read where each decision is made, so DM_NVN_UB can alternate them within one run (ub_var).
@@ -918,8 +927,16 @@ static int bf_fast(void) {
                  bf_pass_reuse,bf_queue_limit(),bf_store_unwritten,bf_inpass_clear);
         const char *scene = getenv("DM_BROFORCE_HALF_SCENE");
         bf_half_scene = enabled && scene && !strcmp(scene, "1");
-        if (bf_trace_uploads)
-            MLOG("[bf-scene] internal=%s output=unchanged", bf_half_scene ? "640x360" : "native");
+        const char *lines = getenv("DM_BROFORCE_SCENE_HEIGHT");
+        if (lines && *lines) { int h = atoi(lines);
+            if (h >= 180 && h <= 630 && h % 90 == 0) { bf_scene_h = (unsigned)h; bf_scene_w = (unsigned)h * 16 / 9; }
+            else MLOG("[RED] DM_BROFORCE_SCENE_HEIGHT=%s: a multiple of 90 from 180 to 630; keeping 360", lines); }
+        const char *filter = getenv("DM_BROFORCE_SCENE_FILTER");
+        bf_scene_nearest = bf_half_scene && filter && !strcmp(filter, "nearest");
+        if (bf_trace_uploads) {
+            if (bf_half_scene) MLOG("[bf-scene] internal=%ux%u output=unchanged windowFilter=%s", bf_scene_w, bf_scene_h, bf_scene_nearest ? "nearest" : "game");
+            else MLOG("[bf-scene] internal=native output=unchanged");
+        }
         const char *index_bytes = getenv("DM_BROFORCE_INDEX_BYTES");
         const char *batch_updates = getenv("DM_BROFORCE_BATCH_UPDATES");
         bf_index_bytes = enabled && index_bytes && atoi(index_bytes)==1;
@@ -1638,7 +1655,8 @@ static int *ub_var(const char *nm) {
     extern int g_bloom_q, g_dm_present_link, g_dm_present_ordered, g_dm_present_mindur;
     static const struct { const char *n; int *p; } t[] = { {"g_bloom_q", &g_bloom_q}, {"g_dm_present_link", &g_dm_present_link}, {"g_frz_on", &g_frz_on},
         {"g_dm_present_ordered", &g_dm_present_ordered}, {"g_dm_present_mindur", &g_dm_present_mindur}, {"g_copy_batch", &g_copy_batch}, {"g_pass_fence", &g_pass_fence},
-        {"bf_store_unwritten", &bf_store_unwritten}, {"bf_inpass_clear", &bf_inpass_clear}, {"bf_pass_reuse", &bf_pass_reuse}, {"bf_wide_queue", &bf_wide_queue} };
+        {"bf_store_unwritten", &bf_store_unwritten}, {"bf_inpass_clear", &bf_inpass_clear}, {"bf_pass_reuse", &bf_pass_reuse}, {"bf_wide_queue", &bf_wide_queue},
+        {"bf_scene_nearest", &bf_scene_nearest} };
     for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) if (!strcmp(nm, t[i].n)) return t[i].p;
     return dlsym(RTLD_DEFAULT, nm);
 }
@@ -2783,8 +2801,8 @@ static int legacy_initial_content(const tex_t *t, id<MTLTexture> mt) {
 }
 // Round the lower edge down and the upper edge up, including thin clips.
 static MTLScissorRect bf_half_scissor(MTLScissorRect s) {
-    NSUInteger x = s.x / 2, y = s.y / 2;
-    return (MTLScissorRect){ x, y, (s.x+s.width+1)/2-x, (s.y+s.height+1)/2-y };
+    NSUInteger x = s.x * bf_scene_w / 1280, y = s.y * bf_scene_h / 720;
+    return (MTLScissorRect){ x, y, ((s.x+s.width)*bf_scene_w+1279)/1280-x, ((s.y+s.height)*bf_scene_h+719)/720-y };
 }
 // Only the first use as an offscreen attachment can opt a new allocation in.
 // Keep the guest layout and offsets intact. Sampling uses normalized coordinates.
@@ -2799,7 +2817,7 @@ static int bf_scene_candidate(const tex_t *t, MTLTextureDescriptor *d) {
 }
 static int bf_scaled(const tex_t *t, id<MTLTexture> mt) {
     return bf_half_scene && t && t->d.width == 1280 && t->d.height == 720 &&
-           mt.width == 640 && mt.height == 360;
+           mt.width == bf_scene_w && mt.height == bf_scene_h;
 }
 static id<MTLTexture> tex_mtl_(const tex_t *ct, int attachment);
 static id<MTLTexture> tex_mtl(const tex_t *ct) { AP_B; id<MTLTexture> r = tex_mtl_(ct, 0); AP_E(4); return r; }
@@ -2887,7 +2905,7 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct, int attachment) {
         if (!d) return nil;
         int initial = legacy_initial_data(t, d.pixelFormat);
         if (attachment && !initial && bf_scene_candidate(t,d)) {
-            d.width = 640; d.height = 360;
+            d.width = bf_scene_w; d.height = bf_scene_h;
         }
         if (bf_half_scene && bf_trace_uploads && t->d.width==1280 && t->d.height==720) {
             static _Atomic unsigned reports;
@@ -3829,7 +3847,7 @@ static id<MTLRenderCommandEncoder> rp_begin_ex_(int clear_only) {
             if (bf_trace_uploads) bf_pass_stats.window_passes++;
         }
         bf_half_pass = 0;
-        if (bf_half_scene && g_pass.tw == 640 && g_pass.th == 360 && R.rt.n &&
+        if (bf_half_scene && g_pass.tw == bf_scene_w && g_pass.th == bf_scene_h && R.rt.n &&
             bf_scaled(R.rt.color[0],pd.colorAttachments[0].texture)) {
             // Keep the combined depth/stencil allocation intact. Metal limits
             // tile work to the same area as the reduced color attachment.
@@ -6235,6 +6253,17 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
                 bmask |= 1u << (b->bw - 1);
                 memcpy(bk[b->bw - 1], g_sbk[sid], sizeof bk[0]);
             } else slots[aid] = sid && sid < g_nsreg && g_srid[sid] ? g_srid[sid] : dummy_samp_rid();
+            if (bf_window_pass && bf_scene_nearest && b->kind == NVN_RB_SAMPT && ss && reg < NTEX && !(b->bw && g_sview_w[sid])) {   // DM_BROFORCE_SCENE_FILTER (see bf_scene_nearest); a combined handle names its texture
+                int ttid = (int)(S.tex[nvn_stage][reg] & 0xfffff);
+                if (ttid > 0 && ttid < g_ntreg && g_treg[ttid].ok && g_treg[ttid].t.d.width == 1280 && g_treg[ttid].t.d.height == 720) {
+                    __unsafe_unretained id<MTLTexture> tv = (__bridge id<MTLTexture>)tex_fast(ttid);
+                    if (tv && tv.width == bf_scene_w && tv.height == bf_scene_h) {
+                        if (!bf_near_samp) { MTLSamplerDescriptor *nd = [MTLSamplerDescriptor new]; nd.supportArgumentBuffers = YES;   // nearest, clamped, one level: the descriptor's defaults
+                            bf_near_samp = [g_dev newSamplerStateWithDescriptor:nd]; bf_near_rid = bf_near_samp ? legacy_sampler_rid(bf_near_samp) : 0; }
+                        if (bf_near_samp) { ss = bf_near_samp; slots[aid] = bf_near_rid; }
+                    }
+                }
+            }
             if (ss) [g_sub_samplers addObject:ss]; // Retain the actual twin through submission completion too.
             if (min_candidate) min_reduction_bind_sampler(&min_binding, b, sid, sid > 0 && sid < g_nsreg && g_sreg_ok[sid] ? &g_sreg[sid] : NULL, ss != nil);
             geometry_diag_sampler(sh, nvn_stage, b, sid);
@@ -8657,7 +8686,7 @@ frz_plain:;
       if (!(g_ed.ok & ED_SREF) || g_ed.sref != sr) { enc_r_stencil_ref(en, sr, sr); g_ed.sref = sr; g_ed.ok |= ED_SREF; } }
     // Clip in guest coordinates before converting to Metal pixels.
     NSUInteger tw = g_pass.tw, th = g_pass.th;
-    if (bf_half_pass) { tw *= 2; th *= 2; }
+    if (bf_half_pass) { tw = 1280; th = 720; }
     // When the UI rectangle does not touch the top edge of the picture (iPad true full screen: the UI is laid out at 16:9 at the bottom of the picture, see dm/host/dm_uiscreen.c), UI draws are shifted down as a whole: a vertical offset is added to the projection matrix (ui_mat_patch), and the scissor moves down with it.
     // A UI draw = 4 vertices, 2 attributes, 20-byte vertices, in a pass of its own and composited at end of frame (measured: startup loading, character select, character creation, entering-game loading, in-game, open panel, and full-screen map never mix in other draws).
     // When the matrix cannot be read this time (there are still unlanded writes in this submit), fall back to moving the viewport: same position, except that widgets lifted to the top get clipped by the viewport's top edge this one time.
@@ -8670,7 +8699,7 @@ frz_plain:;
     if (moff != g_ui_moff) { g_ui_moff = moff; g_args_dirty[0] = 1; }
     { MTLViewport v = S.has_vp ? (MTLViewport){S.vp[0][0], S.vp[0][1] + vo, S.vp[0][2], S.vp[0][3] * vs, S.dr[0], S.dr[1]} : (MTLViewport){0, vo, tw, th * vs, 0, 1};
       if (atomic_load_explicit(&g_origin_ll, memory_order_relaxed)) { v.originY += v.height; v.height = -v.height; }   // lower-left origin (see g_origin_ll)
-      if (bf_half_pass) { v.originX *= .5; v.originY *= .5; v.width *= .5; v.height *= .5; }
+      if (bf_half_pass) { double f = bf_scene_h / 720.0; v.originX *= f; v.originY *= f; v.width *= f; v.height *= f; }
       if (!(g_ed.ok & ED_VP) || memcmp(&g_ed.vp, &v, sizeof v)) { enc_r_viewport(en, v); g_ed.vp = v; g_ed.ok |= ED_VP; } }
     MTLScissorRect sc = {0, 0, tw, th};
     if (R.has_sc) {
@@ -9067,9 +9096,9 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
                                   tmp,0,pitch,pitch*mt.height);
         enc_b_end(b); [cb commit]; [cb waitUntilCompleted];
         for (int y=0; y<r->height; y++) {
-            const uint8_t *src = (const uint8_t *)tmp.contents + ((r->yoffset+y)/2)*pitch;
+            const uint8_t *src = (const uint8_t *)tmp.contents + ((NSUInteger)(r->yoffset+y)*bf_scene_h/720)*pitch;
             for (int x=0; x<r->width; x++)
-                memcpy(dst + y*row + x*4,src + ((r->xoffset+x)/2)*4,4);
+                memcpy(dst + y*row + x*4,src + ((NSUInteger)(r->xoffset+x)*bf_scene_w/1280)*4,4);
         }
         return;
     }
@@ -9706,7 +9735,7 @@ static id<MTLDepthStencilState> clr_dss(int dw, unsigned sm) {
 static int clr_scissor(MTLScissorRect *sc) {
     NSUInteger tw = g_pass.tw, th = g_pass.th; *sc = (MTLScissorRect){0, 0, tw, th};
     if (!R.has_sc) return tw && th;
-    if (bf_half_pass) { tw *= 2; th *= 2; }
+    if (bf_half_pass) { tw = 1280; th = 720; }
     long x0 = R.sc.x < 0 ? 0 : R.sc.x, y0 = R.sc.y < 0 ? 0 : R.sc.y, x1 = (long)R.sc.x + R.sc.w, y1 = (long)R.sc.y + R.sc.h;
     if (x1 > (long)tw) x1 = (long)tw; if (y1 > (long)th) y1 = (long)th;
     if (x1 <= x0 || y1 <= y0) return 0;

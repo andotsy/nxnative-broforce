@@ -202,6 +202,15 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Found on:** [Broforce](../../dm/games/010060A00B53C000/README.md#frame-delivery) on the iPad 7 (iPadOS 15.5).
 - **Not checked:** other games on the classic path, and a device whose display link is silent and falls back to it.
 
+### First thread at ordinary priority beside a real-time render thread
+
+- **Symptom:** a game with a render thread of its own runs a few frames a second under the rate its GPU time allows, on a device with two cores. The GPU has idle time, `nvnWindowAcquireTexture` does not block, and the guest's first thread uses half to three quarters of a core without ever waiting: in stack samples it is rarely blocked, and often runnable inside `pthread_mutex_unlock` at the end of `SignalProcessWideKey`, just after it woke another thread.
+- **Cause:** the time-constraint policy goes to the thread that acquires the window's textures. Where that is the game's render thread, the first thread, which runs the game's logic and is the frame's critical path, keeps its ordinary priority (47). With both cores in use the render thread it wakes takes its core, and it shares what is left with the workers and the helper threads of its own priority. On the iPad 7 Broforce's first thread needs 10 to 12 ms of CPU time a frame and the process loads the two cores to 130 %.
+- **Fix:** `DM_RT_MAIN=1` gives the guest's first thread the same policy (`rt_main_tick` in `hle_nvn.c`), with the computation declared from its CPU time per frame (1.25 times the p90 or 1.1 times the peak of 120 frames, at most 0.9 of the period). Off by default; a game's preset turns it on. It does nothing where the first thread acquires the textures itself.
+- **Measured:** Broforce on the iPad 7 with a full-size scene, standing at a level's start: 53 to 57 frames a second without it, 59 to 60 with it. Leaving the policy again is not a fair comparison within one run: the thread then loses its QoS class too and runs at priority 31, which gave 45 to 47.
+- **Found on:** [Broforce](../../dm/games/010060A00B53C000/README.md#first-thread-priority) on the iPad 7 (iPadOS 15.5).
+- **Not checked:** other games with a render thread, devices with more cores, and the effect on power.
+
 ### Long frames a test run makes itself
 
 - **Symptom:** `[longframe]` lines of 40–180 ms with no new pipelines, a short submit and normal GPU time, which read like CPU hitches in the game: single frames of 60–100 ms, or bursts of 5–12 frames, one of 140–180 ms and the rest about 40 ms.

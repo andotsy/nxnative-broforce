@@ -528,7 +528,9 @@ int main(void) { @autoreleasepool {
         record(OP_END,NULL,0); mtl_exec(commands);
         assert(mtl_wait(mtl_sub_commit(),5000000000ull) && !mtl_last_commit_error());
         id<MTLTexture> surface=tex_mtl(&color), depth=tex_mtl(&z);
-        assert(surface.width==(half?640:1280) && surface.height==(half?360:720));
+        const char *sh=getenv("DM_BROFORCE_SCENE_HEIGHT");   // 360 unless set; the checks below hold for any size whose edges fall on 4 guest pixels
+        assert(bf_scene_h==(unsigned)(half&&sh?atoi(sh):360) && bf_scene_w==bf_scene_h*16/9);
+        assert(surface.width==(half?bf_scene_w:1280) && surface.height==(half?bf_scene_h:720));
         assert(depth.width==1280 && depth.height==720);
         assert(depth.pixelFormat==MTLPixelFormatDepth32Float_Stencil8);
         assert(bf_scaled(&color,surface)==half);
@@ -566,7 +568,7 @@ int main(void) { @autoreleasepool {
         region=(NVNcopyRegion){.xoffset=1270,.yoffset=710,.width=2,.height=2,.depth=1};
         mtl_read_texels(&color,0,0,&region,px,8,16); assert(px[0]==255 && !px[2]);
         MTLScissorRect thin=bf_half_scissor((MTLScissorRect){1279,719,1,1});
-        assert(thin.x==639 && thin.y==359 && thin.width==1 && thin.height==1);
+        assert(thin.x==bf_scene_w-1 && thin.y==bf_scene_h-1 && thin.width==1 && thin.height==1);
         tex_t other=color;
         other.d.width=1920; other.d.height=1080;
         assert(!bf_scene_candidate(&other,tex_desc(&other,0)));

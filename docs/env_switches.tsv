@@ -20,10 +20,12 @@ DM_BOOTPROF	diagnostic	When set, logs boot timing: the loader's breakdown (mappi
 DM_BROFORCE_BATCH_UPDATES	switch	Broforce: `=1` keeps a buffer blit open across pure cache invalidations so that the uniform update after them joins it
 DM_BROFORCE_DEFER_GEOMETRY	switch	Broforce: `=1` holds a vertex or index upload made before its buffer is bound and resolves it at the draw (`[bf-defer]`)
 DM_BROFORCE_FAST	switch	Broforce: `=1` (the handheld preset) turns on the upload fast path of the legacy renderer, which the other `DM_BROFORCE_*` switches refine; `=0` renders as the plain legacy renderer does
-DM_BROFORCE_HALF_SCENE	switch	Broforce: `=1` (the handheld preset) renders eligible 1280x720 offscreen colour targets at 640x360; `=0` renders them at full size (about 4.5 ms more GPU time a frame on the iPad 7)
+DM_BROFORCE_HALF_SCENE	switch	Broforce: `=1` (the handheld preset) renders eligible 1280x720 offscreen colour targets at a reduced size (640x360, or `DM_BROFORCE_SCENE_HEIGHT`); `=0` renders them at full size, which does not hold 60 frames a second on the iPad 7
 DM_BROFORCE_INDEX_BYTES	switch	Broforce: `=1` reads a draw's index bytes to bound the vertices it fetches when a stream binds more than its latest upload wrote
 DM_BROFORCE_INPASS_CLEAR	switch	Broforce: `=1` draws a full depth and stencil clear inside the open pass (off: at most a few percent on the iPad 7)
 DM_BROFORCE_PASS_REUSE	switch	Broforce: `=1` renders the window's load passes over the visible 1280x720 area only
+DM_BROFORCE_SCENE_FILTER	switch	Broforce: `nearest` (the handheld preset) samples the reduced-size scene with nearest filtering in the window's pass, which enlarges it to 1280x720, in place of the game's bilinear; at 960x540 this gives the art-pixel pattern of a full-size scene
+DM_BROFORCE_SCENE_HEIGHT	switch	Broforce: `=<lines>` sets the height of the reduced-size scene under `DM_BROFORCE_HALF_SCENE=1`, a multiple of 90 from 180 to 630 at 16:9 (default 360; the handheld preset sets 540, two pixels per art pixel)
 DM_BROFORCE_SHADER_BARRIER	switch	Broforce: `=1` keeps the open pass across a barrier that only invalidates shader or texture caches while provisional geometry is waiting
 DM_BROFORCE_STORE_UNWRITTEN	switch	Broforce: `=1` does not store an attachment at the end of a pass that loaded it and never wrote it (off: at most a few percent on the iPad 7)
 DM_BROFORCE_TRACE_UPLOADS	diagnostic	Broforce: `=1` logs the fast path's counters every 300 frames (`[bf-upload]`, `[bf-reject]`, `[bf-defer]`, `[bf-pass]`, `[bf-ends]`, `[copy-batch]`)
@@ -365,6 +367,7 @@ DM_RT_AB	diagnostic	`0` selects original rendering and `1` selects the experimen
 DM_RT_AB_TOGGLE	diagnostic	`=<seconds>` alternates `DM_RT_AB` rendering sides on that wall-clock interval for visual comparison
 DM_RT_COMP	switch	`=<ms>` fixes the computation the present thread's time-constraint policy declares; default `auto` re-declares it every 120 frames from that thread's per-frame CPU time (p90 and peak)
 DM_RT_DBG	diagnostic	When set, emits bounded per-frame state for the legacy extrapolation/freeze renderer
+DM_RT_MAIN	switch	`=1`: the guest's first thread takes the Mach time-constraint policy as well when another thread acquires the window's textures (a Unity render thread), with the computation declared from its CPU time per frame; off by default, on in Broforce's handheld preset
 DM_RT_TEST_NOPSO	test	When set, pretends the extrapolation pipeline cannot be built and verifies the run falls back to original rendering
 DM_RUMBLE	player	`0` turns game rumble off (on by default); launcher setting
 DM_RUMBLE_GAIN	player	`=0..3` scales the rumble strength (default 1, `0` is silent); launcher setting

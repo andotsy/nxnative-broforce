@@ -1448,6 +1448,7 @@ NVN(nvnWindowGetCrop, void, const NVNwindow *w, NVNrectangle *r) {   // Bayonett
 static void trow(uint64_t f, const char *name, double v);
 static void set_time_constraint(uint64_t period_ns);
 static void rt_comp_tick(uint64_t period_ns);
+static void rt_main_tick(uint64_t period_ns);
 static double g_rt_comp_ms;   // Currently declared real-time computation amount (ms; 0 = not declared)
 static double g_rt_period_ms;
 static void sleep_until_ns(uint64_t dl);
@@ -1457,6 +1458,7 @@ static int present_itv(const win_t *o);
 static int link_wait(const win_t *o, uint64_t timeout_ns);
 __attribute__((weak)) void dm_main_yield_stats(uint64_t *n, uint64_t *ns) { *n = 0; *ns = 0; }   // The host's hle_thread.c provides the ground truth; 0 in graphics unit tests
 __attribute__((weak)) uint32_t dm_guest_work_qos(unsigned *count) { if (count) *count = 0; return QOS_CLASS_UNSPECIFIED; }
+__attribute__((weak)) uint32_t dm_guest_main_mport(void) { return 0; }   // hle_thread.c: the guest's first thread when it is not the caller
 int mtl_probe_ramp_on(void);   // nvn_mtl.m: DM_FSTEP_PROBE_RAMP (default on; ab with DM_AB)
 __attribute__((weak)) void dm_yield_top(char *out, size_t n) { if (n) snprintf(out, n, "-"); }   // hle_thread.c: the threads that yielded most since the last call; none in graphics unit tests
 __attribute__((weak)) void dm_thread_cpu(char *out, size_t n, double secs) { (void)secs; if (n) snprintf(out, n, "-"); }   // hle_thread.c: guest-thread CPU by Switch priority band since the last call
@@ -1481,6 +1483,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
         static uint64_t rt_period; uint64_t period = present_period(o), rtp = rt_period_ns(o, period);
         if (rtp && rt_period != rtp) { rt_period = rtp; set_time_constraint(rtp); }
         rt_comp_tick(rtp);
+        rt_main_tick(rtp);
         uint64_t p0 = now_ns(); int snap = mtl_snap_on();
         if (snap && mtl_link_active() && mtl_link_stalled()) { if (wait) sleep_until_ns(at); }   // present snapshots (nvn_mtl.m) while the display link is silent (the window in the background or covered):
             // frames are dropped as fast as they come and nothing frees a ring slot later, so the texture's slot time paces the game: unpaced, Breath of the Wild ran 3 to 4.5 times real time there.
@@ -1746,6 +1749,37 @@ static void rt_comp_tick(uint64_t period_ns) {
     // two frames in 120 near 4.4 ms; declared at 2.5 ms (p90 × 1.25) it stalled about once a second, at 30 fps and at 60; declared above the peak it held 60 fps at the same CPU energy
     double p90 = v[107], comp = fmax(p90 * 1.25, v[119] * 1.1), cap = period_ns * 0.9 / 1e6; if (comp > cap) comp = cap; if (comp < 1) comp = 1;
     if (comp > g_rt_comp_ms * 1.15 || comp < g_rt_comp_ms * 0.85) set_time_constraint_comp(period_ns, (uint64_t)(comp * 1e6));
+}
+// DM_RT_MAIN=1: the guest's first thread declares the frame deadline as well when another thread acquires the window's textures. A Unity game with a render thread
+// (Broforce) acquires on that thread, so only it got the time-constraint policy, while the first thread runs the game's scripts, which is most of the frame's CPU time
+// (10 to 12 ms a frame on an iPad 7, whose two cores the process loads to 130 %) and never waits for anything. At its ordinary priority that thread lost its core to
+// the render thread it had just woken and shared it with every helper thread of its own priority: 53 to 55 frames a second where the same GPU load allows 58 to 60.
+// Called on the acquire thread once per frame: the declared computation follows the first thread's CPU time per frame as rt_comp_tick does for the caller's.
+static void rt_main_tick(uint64_t period_ns) {
+    static int on = -1; static thread_t mp;
+    if (on < 0) { const char *e = getenv("DM_RT_MAIN"); on = e && !strcmp(e, "1") && rt_on();
+        if (on && !(mp = (thread_t)dm_guest_main_mport())) on = 0;   // the first thread acquires itself: it has the policy already
+        if (on) LOG("[nvn] DM_RT_MAIN=1: the guest's first thread takes the time-constraint policy too"); }
+    if (!on || !period_ns) return;
+    static uint64_t last, declared_period; static double win[120], declared; static int n;
+    thread_basic_info_data_t bi; mach_msg_type_number_t bc = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(mp, THREAD_BASIC_INFO, (thread_info_t)&bi, &bc) != KERN_SUCCESS) return;
+    uint64_t c = ((uint64_t)bi.user_time.seconds + (uint64_t)bi.system_time.seconds) * 1000000000ull + ((uint64_t)bi.user_time.microseconds + (uint64_t)bi.system_time.microseconds) * 1000ull;
+    if (!last) { last = c; return; }
+    win[n++] = (double)(c - last) / 1e6; last = c;
+    if (n < 120 && declared > 0 && declared_period == period_ns) return;
+    double comp = declared > 0 ? declared : 8, cap = period_ns * 0.9 / 1e6;   // 8 ms until the first 120 frames are measured
+    if (n >= 120) { double v[120]; memcpy(v, win, sizeof v); qsort(v, 120, sizeof *v, dcmp); n = 0; comp = fmax(v[107] * 1.25, v[119] * 1.1); }
+    if (comp > cap) comp = cap; if (comp < 1) comp = 1;
+    if (declared > 0 && declared_period == period_ns && comp <= declared * 1.15 && comp >= declared * 0.85) return;
+    static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
+    thread_time_constraint_policy_data_t p = {
+        .period = (uint32_t)(period_ns * tb.denom / tb.numer), .computation = (uint32_t)((uint64_t)(comp * 1e6) * tb.denom / tb.numer),
+        .constraint = (uint32_t)(period_ns * tb.denom / tb.numer), .preemptible = 1};
+    kern_return_t kr = thread_policy_set(mp, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    if (kr != KERN_SUCCESS) { LOG("[nvn] DM_RT_MAIN: thread_policy_set failed (%d); switched off", kr); on = 0; return; }
+    if (declared <= 0 || comp > declared * 1.5 || comp < declared * 0.67) LOG("[nvn] DM_RT_MAIN: first thread time-constraint policy (period %.3f ms, computation %.3f ms) set", period_ns / 1e6, comp);
+    declared = comp; declared_period = period_ns;
 }
 static void sleep_until_ns(uint64_t dl) {   // absolute time on the monotonic clock
     static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
