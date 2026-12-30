@@ -71,7 +71,7 @@ static void test_dispatch_after(dispatch_time_t when, dispatch_queue_t target, d
 
 @interface TestPlayer : NSObject
 @property BOOL loopEnabled, isMuted;
-@property int starts, stops;
+@property int starts, stops, sends;
 @property NSMutableArray<NSNumber *> *levels;
 @property BOOL failStart, failSend;
 @end
@@ -80,8 +80,12 @@ static void test_dispatch_after(dispatch_time_t when, dispatch_queue_t target, d
 - (BOOL)startAtTime:(NSTimeInterval)t error:(NSError **)e { (void)t; (void)e; self.starts++; return !self.failStart; }
 - (BOOL)stopAtTime:(NSTimeInterval)t error:(NSError **)e { (void)t; (void)e; self.stops++; return YES; }
 - (BOOL)sendParameters:(NSArray<CHHapticDynamicParameter *> *)p atTime:(NSTimeInterval)t error:(NSError **)e {
-    (void)t; (void)e;
-    if (self.failSend) return NO;
+    (void)t;
+    if (self.failSend) {   // as a full ring answers
+        if (e) *e = [NSError errorWithDomain:CoreHapticsErrorDomain code:CHHapticErrorCodeMemoryError userInfo:nil];
+        return NO;
+    }
+    self.sends++;
     for (CHHapticDynamicParameter *v in p) if ([v.parameterID isEqual:CHHapticDynamicParameterIDHapticIntensityControl]) [self.levels addObject:@(v.value)];
     return YES;
 }
@@ -91,14 +95,18 @@ static void test_dispatch_after(dispatch_time_t when, dispatch_queue_t target, d
 @property(copy) void (^resetHandler)(void);
 @property(copy) void (^stoppedHandler)(CHHapticEngineStoppedReason);
 @property TestPlayer *testPlayer;
+@property NSMutableArray<TestPlayer *> *players;   // every player it made
 @property int starts, stops;
 @property BOOL fail;
 @property BOOL failPattern, failPlayer, failSend, handlersAtStart, resetDuringStart, noAdvanced, broken;
 @property int plainPlayers;
 @property(readonly) NSTimeInterval currentTime;
+@property(readonly) int sends;   // levels its players took
 @property(copy) void (^startingReset)(void);
 @end
 @implementation TestEngine
+- (instancetype)init { if ((self = [super init])) _players = [NSMutableArray new]; return self; }
+- (int)sends { int n = 0; for (TestPlayer *p in self.players) n += p.sends; return n; }
 - (NSTimeInterval)currentTime { return now(); }   // an engine's clock runs like the host's
 - (BOOL)startAndReturnError:(NSError **)e {
     self.starts++; self.handlersAtStart = self.resetHandler && self.stoppedHandler;
@@ -115,6 +123,7 @@ static void test_dispatch_after(dispatch_time_t when, dispatch_queue_t target, d
         self.broken = YES; return nil;
     }
     self.testPlayer = [TestPlayer new]; self.testPlayer.failStart = self.failPlayer; self.testPlayer.failSend = self.failSend;
+    [self.players addObject:self.testPlayer];
     return (id)self.testPlayer;
 }
 - (id<CHHapticPatternPlayer>)createPlayerWithPattern:(CHHapticPattern *)p error:(NSError **)e {
@@ -125,6 +134,7 @@ static void test_dispatch_after(dispatch_time_t when, dispatch_queue_t target, d
     }
     self.plainPlayers++;
     self.testPlayer = [TestPlayer new]; self.testPlayer.failStart = self.failPlayer; self.testPlayer.failSend = self.failSend;
+    [self.players addObject:self.testPlayer];
     return (id)self.testPlayer;
 }
 @end
@@ -327,6 +337,8 @@ int main(void) { @autoreleasepool {
         if (lateReset) { lateReset(); drain(); }
         assert(recovered.testPlayer.levels.lastObject.floatValue == 0.6f);   // old callbacks cannot silence the replacement
         send_pair(0, 0); drain();
+        assert(recovered.testPlayer.levels.lastObject.floatValue == 0.6f);   // a controller's next level waits for its interval
+        advance(SEND_INTERVAL);
         assert(recovered.testPlayer.levels.lastObject.floatValue == 0);
     }
     // A server without advanced players (game controllers on macOS 27): the first effect plays at once in plain pulses from a new engine, the pulses
@@ -337,7 +349,7 @@ int main(void) { @autoreleasepool {
     TestEngine *pe = plainc.haptics.engines.lastObject;
     assert(plainc.haptics.attempts == 2 && pe.plainPlayers == 1 && pe.testPlayer.levels.lastObject.floatValue == 0.6f);
     assert(dm_haptics_actual(0, 0).amplitude_low == 0.6f);
-    send_pair(0.2, 0); drain();
+    send_pair(0.2, 0); advance(SEND_INTERVAL);
     assert(pe.plainPlayers == 1 && pe.testPlayer.levels.lastObject.floatValue == 0.2f);
     advance(1.1);
     int pulses = pe.plainPlayers; assert(pulses >= 3);   // renewed while the effect lasts
@@ -346,6 +358,51 @@ int main(void) { @autoreleasepool {
     assert(pe.stops == 1 && pe.testPlayer.stops == 0);   // the engine stopped after the last pulse, which was not cut
     send_pair(0.5, 0); drain();
     assert(plainc.haptics.attempts == 2 && pe.plainPlayers == pulses + 1 && pe.testPlayer.levels.lastObject.floatValue == 0.5f);
+    send_pair(0, 0); drain();
+    // A game that changes its motors in every frame, each on a call of its own (Broforce): a controller's engine takes a level at most once per
+    // SEND_INTERVAL and the newest one always, pulses that have ended take none, and neither does a level no motor would render differently.
+    // Sent as they came, to the playing pulse and the scheduled one, these were 240 sends a second, which filled the engine's ring to gamecontrollerd
+    TestController *busy = [TestController new]; busy.haptics = [TestHaptics new]; busy.haptics.noAdvanced = YES;
+    dm_haptics_apple_controller(0, (id)busy); drain();
+    send_pair(0.5, 0); drain();
+    TestEngine *be = busy.haptics.engines.lastObject;
+    assert(be.plainPlayers == 1 && be.sends == 1 && be.testPlayer.levels.lastObject.floatValue == 0.5f);   // an effect's first level goes out at once
+    for (int i = 1; i <= 10; i++) send_pair(0.5f + i * 0.01f, 0);
+    assert(be.sends == 1);
+    advance(SEND_INTERVAL);
+    assert(be.sends == 2 && fabsf(be.testPlayer.levels.lastObject.floatValue - 0.6f) < 1e-6f);   // one send for the ten, with the last of them
+    send_pair(0.6001f, 0); advance(SEND_INTERVAL * 2);
+    assert(be.sends == 2);   // the same step of a motor: not sent
+    int before = be.sends;
+    for (int frame = 0; frame < 60; frame++) {   // one second of a level that moves in every frame, left motor then right
+        float v = 0.3f + 0.004f * (float)frame;
+        dm_vibration_update l = {0, 0, {v, 160, 0, 320}}, r = {0, 1, {v, 160, 0, 320}};
+        dm_haptics_send(&l, 1); drain(); dm_haptics_send(&r, 1); drain();
+        advance(1 / 60.0);
+    }
+    int perSecond = be.sends - before;
+    assert(be.plainPlayers >= 3 && perSecond >= 28 && perSecond <= 42);   // 30 levels, and again to the playing pulse while the next one is scheduled
+    assert(fabsf(be.testPlayer.levels.lastObject.floatValue - (0.3f + 0.004f * 59) * (float)M_SQRT2) < 0.02f);   // and the level of the last frames
+    // Silence is sent once: the stop a second later has nothing more to write before the engine stops
+    send_pair(0, 0); advance(SEND_INTERVAL);
+    before = be.sends; assert(be.testPlayer.levels.lastObject.floatValue == 0);
+    int stopsBefore = be.stops;
+    advance(1.6);
+    assert(be.sends == before && be.stops == stopsBefore + 1);
+    // A refused send (the engine's ring is full): the effect is given up and the engine replaced, but it is stopped and released only DRAIN later,
+    // when its server has read the backlog. Stopped and released at once, it crashed gamecontrollerd, which left the controller's motors running
+    send_pair(0.5, 0); drain();
+    assert(be.testPlayer.levels.lastObject.floatValue == 0.5f);
+    be.testPlayer.failSend = YES; stopsBefore = be.stops; int attempts = busy.haptics.attempts;
+    send_pair(0.7, 0); advance(SEND_INTERVAL);
+    assert(dm_haptics_actual(0, 0).amplitude_low == 0 && be.stops == stopsBefore);   // failed, and the engine is still running
+    advance(DRAIN - 0.5);
+    assert(be.stops == stopsBefore);
+    send_pair(0.4, 0); drain();   // the backoff is over: the next effect plays on a new engine
+    TestEngine *be2 = busy.haptics.engines.lastObject;
+    assert(busy.haptics.attempts == attempts + 1 && be2 != be && be2.testPlayer.levels.lastObject.floatValue == 0.4f && be.stops == stopsBefore);
+    advance(0.6);
+    assert(be.stops == stopsBefore + 1);   // the old one, after DRAIN
     send_pair(0, 0); drain();
     TestController *split = [TestController new]; split.haptics = [TestHaptics new];
     split.haptics.supportedLocalities = [NSSet setWithObjects:GCHapticsLocalityDefault, GCHapticsLocalityLeftHandle, GCHapticsLocalityRightHandle, nil];
@@ -442,5 +499,5 @@ int main(void) { @autoreleasepool {
     assert(back.closes == 1 && second.closes == 1 && objects == 0);   // every iterator and service released
     assert(ds4_crc((const uint8_t *)"123456789", 9) == 0xCBF43926u);   // the report's CRC32 (IEEE, reflected)
     dm_haptics_apple_shutdown();
-    puts("Apple haptics: channels, pulses, idle release, startup handlers, engine replacement, backoff, stale callbacks, plain players, level cutoff and the DualShock 4 route passed");
+    puts("Apple haptics: channels, pulses, idle release, startup handlers, engine replacement, backoff, stale callbacks, plain players, a controller's send rate, a refused send, level cutoff and the DualShock 4 route passed");
 } }

@@ -30,9 +30,15 @@
 @property(nonatomic) unsigned failures;
 @property(nonatomic) BOOL simple;   // the engine's server offers no advanced players: plain players play the effect in pulses
 @property(nonatomic) id<CHHapticPatternPlayer> previous;   // the pulse before the scheduled one, still playing
+@property(nonatomic) NSTimeInterval previousEnd;   // engine time at which it ends
 @property(nonatomic) NSTimeInterval pulseEnd;   // engine time at which the last scheduled pulse ends
 @property(nonatomic) dm_haptic_level level;   // the level the next pulse starts at
+@property(nonatomic) int sentIntensity, sentSharpness;   // the level the players have, in send steps (-1: not known, send it)
+@property(nonatomic) NSTimeInterval nextSend;   // host time before which a controller is sent no further level
+@property(nonatomic) BOOL sendQueued;   // a timer sends the level then
+@property(nonatomic) NSTimeInterval drainBy;   // host time until which the engine's server may be reading a backlog of its commands (failed)
 - (void)apply:(dm_haptic_level)level;
+- (BOOL)push;
 - (void)stop;
 @end
 
@@ -54,6 +60,19 @@ static NSTimeInterval now(void) {
 // each one PULSE long, the next scheduled where the last ends while the effect lasts; a stop silences them and waits for the last one to end
 #define PULSE 0.5
 #define PULSE_LEAD 0.15   // the next pulse is made this long before the last one ends
+// Every level sent to an engine is two commands (about 300 bytes) in a ring of about 100 KB that the engine shares with its haptic server, for a controller
+// gamecontrollerd. That server reads the ring in bursts, with pauses of 0.1 to over 2 s between them (iPadOS 15.5, DualShock 4, from its own log lines).
+// Broforce changes both motors in every frame, each on a call of its own: sent as they came, to the playing pulse and to the scheduled one, that was 240
+// sends a second, and a pause of 1.3 s filled the ring (sendParameters fails with CoreHaptics -4899, "Unable to wait for enough write space in ring
+// buffer"). So a controller's level goes out at most once per SEND_INTERVAL, the newest one always, only to pulses that have not ended and only when a
+// motor would render it differently (push): at most about 40 sends a second. The DualShock 4's driver itself writes its report 30 times a second
+#define SEND_INTERVAL (1 / 30.0)
+// How long a failed engine is kept before it is stopped and released (failed)
+#define DRAIN 3.0
+static int level_step(float x, int steps) {   // 0 only for silence
+    x = isfinite(x) ? fmaxf(0, fminf(1, x)) : 0;
+    return x > 0 ? MAX(1, (int)lrintf(x * steps)) : 0;
+}
 static CHHapticPattern *simple_pattern(dm_haptic_level level, NSError **error) {
     CHHapticEvent *event = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous parameters:@[
         [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:1],
@@ -86,35 +105,48 @@ static void report(NSError *e, NSString *target, const char *stage) {
 }
 
 @implementation DmRumbleChannel
+- (instancetype)init {
+    if ((self = [super init])) _sentIntensity = _sentSharpness = -1;
+    return self;
+}
 - (void)stop {
     self.generation++; self.silenceGeneration++;
     self.engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) { (void)reason; }; self.engine.resetHandler = ^{};
+    NSTimeInterval wait = MAX(0, self.drainBy - now());   // after a failure: see failed
     if (self.simple) {
         // Never cut a pulse: silence the playing ones and stop the engine once the last has ended
-        NSArray *zero = @[[[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl value:0 relativeTime:0]];
-        [self.previous sendParameters:zero atTime:CHHapticTimeImmediate error:nil];
-        [self.pattern sendParameters:zero atTime:CHHapticTimeImmediate error:nil];
+        if (self.previous && self.previousEnd <= self.engine.currentTime) self.previous = nil;
+        if (self.sentIntensity) {   // already silent otherwise: nothing more goes into the ring before the engine stops
+            NSArray *zero = @[[[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl value:0 relativeTime:0]];
+            [self.previous sendParameters:zero atTime:CHHapticTimeImmediate error:nil];
+            [self.pattern sendParameters:zero atTime:CHHapticTimeImmediate error:nil];
+        }
         self.pattern = nil; self.previous = nil; self.level = (dm_haptic_level){0, 0};
         NSTimeInterval left = self.engine ? self.pulseEnd - self.engine.currentTime : 0;
-        if (left > 0) {
-            __weak DmRumbleChannel *weak = self; CHHapticEngine *engine = self.engine;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((left + 0.05) * NSEC_PER_SEC)), queue, ^{
-                DmRumbleChannel *c = weak; if (c && c.engine == engine && c.pattern) return;   // a new effect took the engine meanwhile
-                [engine stopWithCompletionHandler:nil];
-            });
-            return;
-        }
+        if (left > 0) wait = MAX(wait, left + 0.05);
     } else {
         [self.pattern stopAtTime:CHHapticTimeImmediate error:nil]; self.pattern = nil;
     }
-    [self.engine stopWithCompletionHandler:nil];   // the engine stays: the next effect restarts it
+    self.sentIntensity = self.sentSharpness = -1; self.nextSend = 0;   // the next effect's first level goes out at once
+    CHHapticEngine *engine = self.engine;
+    if (wait > 0 && engine) {
+        __weak DmRumbleChannel *weak = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)), queue, ^{
+            DmRumbleChannel *c = weak; if (c && c.engine == engine && c.pattern) return;   // a new effect took the engine meanwhile
+            [engine stopWithCompletionHandler:nil];
+        });
+        return;
+    }
+    [engine stopWithCompletionHandler:nil];   // the engine stays: the next effect restarts it
 }
 // The next pulse at the current level, from where the last one ends, and the renewal of the one after while the effect lasts
 - (BOOL)pulse:(NSError **)error {
     id<CHHapticPatternPlayer> next = [self.engine createPlayerWithPattern:simple_pattern(self.level, error) error:error];
     NSTimeInterval at = MAX(self.engine.currentTime, self.pulseEnd);
     if (!next || ![next startAtTime:at error:error]) return NO;
-    self.previous = self.pattern; self.pattern = next; self.pulseEnd = at + PULSE;
+    self.previous = self.pattern; self.previousEnd = self.pulseEnd; self.pattern = next; self.pulseEnd = at + PULSE;
+    // The new pulse starts at the current level, the playing one has the last level sent: when they differ, neither stands for both
+    if (level_step(self.level.intensity, 255) != self.sentIntensity) self.sentIntensity = -1;
     __weak DmRumbleChannel *weak = self; uint64_t generation = self.generation;
     NSTimeInterval wait = MAX(0, self.pulseEnd - PULSE_LEAD - self.engine.currentTime);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)), queue, ^{
@@ -126,7 +158,13 @@ static void report(NSError *e, NSString *target, const char *stage) {
 }
 - (void)failed:(NSError *)error stage:(const char *)stage {
     report(error, self.target, stage);
-    [self stop]; self.engine = nil;   // A failed helper connection must not be reused for every later vibration.
+    // The engine is replaced, but not stopped and released at once. A refused send means its ring is full: the server has not read it for a while and reads
+    // the whole backlog in one go when it goes on. An engine that was stopped and released in the middle of that took gamecontrollerd down three times in one
+    // day (iPadOS 15.5, DualShock 4): it crashed in HapticSharedMemory::readCommand on the ring it no longer had, 5 ms after the stop. The DualShock 4's driver
+    // then went on writing the last motor levels 30 times a second, so the controller buzzed until it was turned off, and no later effect reached it
+    // (docs/reference/services.md). DRAIN later the server has read what the engine sent
+    self.drainBy = now() + DRAIN;
+    [self stop]; self.engine = nil; self.drainBy = 0;   // A failed helper connection must not be reused for every later vibration.
     self.failures = MIN(self.failures + 1, 4u);
     self.retryAfter = now() + (1u << (self.failures - 1));
     dm_haptics_clear(self.player);
@@ -203,17 +241,7 @@ static void report(NSError *e, NSString *target, const char *stage) {
     } else if (self.simple && level.intensity > 0 && self.pulseEnd <= self.engine.currentTime) {
         if (![self pulse:&error]) { [self failed:error stage:"start pulse"]; return; }   // the pulses ran out while the effect was silent
     }
-    // Controls live outside the loop: the loop boundary never replays an initial intensity.
-    NSArray *parameters = @[
-        [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl value:level.intensity relativeTime:0],
-        [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticSharpnessControl value:level.sharpness - 0.5f relativeTime:0]
-    ];
-    [self.previous sendParameters:parameters atTime:CHHapticTimeImmediate error:nil];   // still playing until the scheduled pulse starts
-    if (![self.pattern sendParameters:parameters atTime:CHHapticTimeImmediate error:&error]) {
-        [self failed:error stage:"send parameters"]; return;
-    }
-    self.failures = 0;
-    if (!self.simple) ((id<CHHapticAdvancedPatternPlayer>)self.pattern).isMuted = NO;
+    if (![self push]) return;
     if (level.intensity == 0) {
         // Reuse a warm player for nearby pulses, then release idle hardware. This never times out an active effect.
         __weak DmRumbleChannel *weak = self;
@@ -221,6 +249,40 @@ static void report(NSError *e, NSString *target, const char *stage) {
             DmRumbleChannel *c = weak; if (c && c.silenceGeneration == silence) [c stop];
         });
     }
+}
+// The current level to the players, a controller's as SEND_INTERVAL allows. NO: the channel failed
+- (BOOL)push {
+    if (!self.pattern) return YES;
+    int intensity = level_step(self.level.intensity, 255), sharpness = (int)lrintf(fmaxf(0, fminf(1, self.level.sharpness)) * 32);
+    if (intensity == self.sentIntensity && (sharpness == self.sentSharpness || !intensity)) return YES;
+    NSTimeInterval t = now();
+    if (t < self.nextSend - 1e-4) {   // the newest level goes out when the interval is over (a timer that fires a moment early sends)
+        if (!self.sendQueued) {
+            self.sendQueued = YES;
+            __weak DmRumbleChannel *weak = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((self.nextSend - t) * NSEC_PER_SEC)), queue, ^{
+                DmRumbleChannel *c = weak; if (!c) return;
+                c.sendQueued = NO; [c push];
+            });
+        }
+        return YES;
+    }
+    // Controls live outside the loop: the loop boundary never replays an initial intensity.
+    NSArray *parameters = @[
+        [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl value:self.level.intensity relativeTime:0],
+        [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticSharpnessControl value:self.level.sharpness - 0.5f relativeTime:0]
+    ];
+    NSError *error = nil;
+    if (self.previous && self.previousEnd <= self.engine.currentTime) self.previous = nil;   // it has ended: nothing left to control
+    [self.previous sendParameters:parameters atTime:CHHapticTimeImmediate error:nil];   // still playing until the scheduled pulse starts
+    if (![self.pattern sendParameters:parameters atTime:CHHapticTimeImmediate error:&error]) {
+        [self failed:error stage:"send parameters"]; return NO;
+    }
+    self.sentIntensity = intensity; self.sentSharpness = sharpness;
+    if ([self.target hasPrefix:@"controller"]) self.nextSend = t + SEND_INTERVAL;
+    self.failures = 0;
+    if (!self.simple) ((id<CHHapticAdvancedPatternPlayer>)self.pattern).isMuted = NO;
+    return YES;
 }
 @end
 
