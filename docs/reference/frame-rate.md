@@ -221,6 +221,17 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Found on:** [Broforce](../../dm/games/010060A00B53C000/README.md#first-thread-priority) on the iPad 7 (iPadOS 15.5).
 - **Not checked:** other games with a render thread, devices with more cores, and the effect on power.
 - **Side effect:** the game's audio thread can then run too late to keep its queue filled: [The audio thread behind two time-constraint threads](audio.md#the-audio-thread-behind-two-time-constraint-threads).
+- **Tried and dropped:** the same policy for the job workers the first thread waits for (the frame as the period, 2 ms of computation, due within 3 ms). In Broforce on the iPad 7 the first thread waits 0.5 to 1.3 ms a frame for its two workers, with single waits of 5 to 10 ms. Alternated every 20 seconds in one fight, the policy cut the longest wait per window from 9.0 to 3.2 ms and cost frame rate: 59.8 to 55.7 present calls a second, frame time p95 19.8 to 28.0 ms. Four time-constraint threads are too many for two cores.
+- **To see what the first thread waits for:** `DM_THREAD_WAITS=1` adds a line to each report window, `first thread waits`, with its blocked time per frame by engine call site and by the thread whose wake ended each wait.
+
+### The processor's clock is capped while the game is in front (A10)
+
+- **Symptom:** the first thread is the frame's critical path and one core is 96 to 100 % busy in the busiest scenes, yet the clock the log reports (`mean clock`) never passes 1.93 GHz: not at a lower resolution, not cold, not in any of 85 runs.
+- **Cause:** the system does not use the processor's two top performance states while the game is in front. Two busy loops added beside the game ran in the state two below the top (V7 of V0 to V9) for 89 to 100 % of the time and one below it for the rest, with the game in a level, at its menu, and paused with the GPU in its lowest state; alone on the home screen the same loops ran in the top state for 80 to 100 %. No thermal limiter was active in either case.
+- **Fix:** none found. It is not the port's thread policies: without them (`DM_RT=0 DM_RT_MAIN=0 DM_RT_AUDIO=0`) the states were the same. Do not plan on the processor's nominal top clock; the CPU time per frame measured in play is what the game gets.
+- **How to read it:** the system's `CPU Stats` report channels, `CPU Core Performance States` for the time in each state and `CPU Complex Thermal/UPO Limiting` for the limiters.
+- **Found on:** [Broforce](../../dm/games/010060A00B53C000/README.md#first-thread-priority) on the iPad 7 (iPadOS 15.5).
+- **Not checked:** what sets the limit (the GPU being powered, the audio session, the app being in front); other devices and system versions.
 
 ### Long frames a test run makes itself
 

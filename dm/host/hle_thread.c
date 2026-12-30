@@ -69,6 +69,7 @@ typedef struct thr {
     struct thr *next;          // Wait chain
     struct thr *all;           // All-threads chain (for the state dump)
     int last_svc; uint64_t last_lr;
+    uint64_t last_fp; uint32_t woke_by; uint64_t woke_at;   // DM_THREAD_WAITS (first thread only): the frame pointer at its last SVC, and who ended its wait and when
     int closed;                // Handle closed: the object is freed only when this holds together with exited (Horizon: the thread object goes away with the last reference)
     uint64_t nsvc;             // SVC count (for the state dump)
     uint32_t svch[256], svch_seen[256];   // SVC number histogram, and the counts at the previous dump (the state dump shows what each thread has been doing since the last one)
@@ -260,12 +261,67 @@ static void note_runnable(thr_t *t) {
         if (self->hand[i].by != t && self->hand[i].by->hand_epoch == self->hand[i].epoch) t->hand[t->nhand++] = self->hand[i];   // only handoffs still in progress
     if (t->prio < self->prio && t->mask == 1ull << (self->core & 63) && !(self->mask & ~t->mask)) self->yield_pending = 1;   // a waker that can run on another core is not held (dm_yield_to_core_peers)
 }
+// ---------- DM_THREAD_WAITS=1: what the game's first thread waits for ----------
+// The first thread runs the scripts and is the frame's critical path; a sample of its stacks shows where it is blocked, not for whom. With the switch each of
+// its waits is put down to the game call site it came from (the second return address inside the main module above the SVC: the caller of the engine's own
+// wait wrapper) and to the thread whose wake ended it, with the time from that wake to the first thread running again. Reported per frame with the thread
+// CPU line. Off by default: the call site costs a walk of the guest's frame records at every wait.
+static int g_fw_on = -1;
+static struct { uint64_t site; uint32_t by; uint64_t n, ns, run_ns, max_ns; } g_fw[24];   // under G; by 0 = a host thread, ~0 = timed out
+static int fw_on(void) { if (g_fw_on < 0) { const char *e = getenv("DM_THREAD_WAITS"); g_fw_on = e && atoi(e); if (g_fw_on) LOG("DM_THREAD_WAITS=1: the first thread's waits are reported by call site and waker"); } return g_fw_on; }
+static uint64_t fw_site(uint64_t fp) {
+    uint64_t site = 0; int seen = 0;
+    for (int i = 0; i < 16 && fp && !(fp & 7); i++) {
+        uint64_t rec[2]; vm_size_t got = 0;
+        if (vm_read_overwrite(mach_task_self(), fp, sizeof rec, (vm_address_t)rec, &got) != KERN_SUCCESS || got != sizeof rec) break;
+        module_t *m = module_of((void *)rec[1]);
+        if (m && !strcmp(m->name, "main")) { site = rec[1]; if (++seen == 2) break; }
+        if (rec[0] <= fp) break;
+        fp = rec[0];
+    }
+    return site;
+}
+static void fw_note(thr_t *t, uint64_t t0, int timed_out) {
+    uint64_t now = now_ns(), site = fw_site(t->last_fp); uint32_t by = timed_out ? ~0u : t->woke_by; int k = -1;
+    for (int i = 0; i < 24; i++) { if (g_fw[i].n && g_fw[i].site == site && g_fw[i].by == by) { k = i; break; } if (!g_fw[i].n && k < 0) k = i; }
+    if (k < 0) return;
+    if (!g_fw[k].n) { g_fw[k].site = site; g_fw[k].by = by; g_fw[k].ns = g_fw[k].run_ns = g_fw[k].max_ns = 0; }
+    g_fw[k].n++; g_fw[k].ns += now - t0; if (now - t0 > g_fw[k].max_ns) g_fw[k].max_ns = now - t0;
+    if (!timed_out && t->woke_at && now > t->woke_at) g_fw[k].run_ns += now - t->woke_at;
+}
+// The report since the last call, the longest waits first; 0 when the switch is off or the first thread did not wait
+int dm_first_waits(char *out, size_t cap, double frames) {
+    if (!fw_on() || frames <= 0) return 0;
+    size_t o = 0; int any = 0; out[0] = 0;
+    pthread_mutex_lock(&G);
+    for (int shown = 0; shown < 7; shown++) {
+        int b = -1; for (int i = 0; i < 24; i++) if (g_fw[i].n && (b < 0 || g_fw[i].ns > g_fw[b].ns)) b = i;
+        if (b < 0) break;
+        module_t *m = g_fw[b].site ? module_of((void *)g_fw[b].site) : NULL; char who[24];
+        if (g_fw[b].by == ~0u) snprintf(who, sizeof who, "timed out"); else if (!g_fw[b].by) snprintf(who, sizeof who, "by a host thread"); else snprintf(who, sizeof who, "by %#x", g_fw[b].by);
+        if (o < cap) o += (size_t)snprintf(out + o, cap - o, "%s%s+%#llx %s %.2f waits %.2f ms (longest %.1f ms, wake to running %.3f ms)", any ? "; " : "", m ? m->name : "?",
+            (unsigned long long)(m ? g_fw[b].site - (uint64_t)(uintptr_t)m->base : g_fw[b].site), who, g_fw[b].n / frames, g_fw[b].ns / 1e6 / frames, g_fw[b].max_ns / 1e6, g_fw[b].run_ns / 1e6 / frames);
+        g_fw[b].n = 0; any = 1;
+    }
+    for (int i = 0; i < 24; i++) g_fw[i].n = 0;
+    pthread_mutex_unlock(&G);
+    return any;
+}
 static void wake(thr_t *t, int64_t res) {
     wait_unlink(t); t->wkind = 0; t->woke = 1; t->wres = res; pthread_cond_signal(&t->cv);
+    if (g_fw_on > 0 && t->handle == 0x1001) { thr_t *self = pthread_getspecific(g_keythr); t->woke_by = self ? self->handle : 0; t->woke_at = now_ns(); }
     note_runnable(t);
 }
 // Suspend until woken or timed out (ns<0 infinite, 0 immediate timeout); returns wres or R_TIMEOUT
+static int64_t block_wait(thr_t *t, int kind, int64_t ns);
 static int64_t block(thr_t *t, int kind, int64_t ns) {
+    if (ns == 0 || t->handle != 0x1001 || !fw_on()) return block_wait(t, kind, ns);
+    uint64_t t0 = now_ns(); t->woke_by = 0; t->woke_at = 0;
+    int64_t r = block_wait(t, kind, ns);
+    fw_note(t, t0, !t->woke_at);
+    return r;
+}
+static int64_t block_wait(thr_t *t, int kind, int64_t ns) {
     t->wkind = kind; t->woke = 0; t->next = g_wait; g_wait = t; t->wseq = ++g_wseq;
     if (ns == 0) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
     hand_leave(t);
@@ -947,7 +1003,7 @@ int svc_thread(int num, uint64_t *regs) {
     return r;
 }
 static int svc_thread_impl(int num, uint64_t *regs) {
-    { thr_t *me = pthread_getspecific(g_keythr); if (me) { me->last_svc = num; me->last_lr = regs[30]; me->nsvc++; me->svch[num & 255]++; } }
+    { thr_t *me = pthread_getspecific(g_keythr); if (me) { me->last_svc = num; me->last_lr = regs[30]; me->last_fp = regs[29]; me->nsvc++; me->svch[num & 255]++; } }
     if (g_flag.thr && num != 0x0B) { thr_t *me = pthread_getspecific(g_keythr); LOG("[%#x] svc %#x x0=%#llx x1=%#llx x2=%#llx x3=%#llx", me ? me->handle : 0, num, regs[0], regs[1], regs[2], regs[3]); }
     switch (num) {
     case 0x08: {  // CreateThread(→w1 handle; x1 entry, x2 argument, x3 stack top, w4 priority, w5 core)

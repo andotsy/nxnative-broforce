@@ -427,6 +427,7 @@ DM_TEST_UP_LOST	diagnostic	`=<batch index>` treats that batch of uploads as drop
 DM_THERMAL_CAP	switch	`0` turns off the thermal cap, which holds the frame step at 30 fps while iOS reports a serious or critical thermal state (on by default)
 DM_THR	diagnostic	`=1` logs each SVC (except `SleepThread`) with its first four arguments, and each `CreateThread` with entry, stack, priority and core
 DM_THRCPU	diagnostic	`=<tsv path>[,<seconds>]` writes each thread's CPU time (100% = one core) and the total every interval (default 10 s); on iOS a relative path is under `Documents`
+DM_THREAD_WAITS	diagnostic	`=1` adds `first thread waits` to each report window: the guest's first thread's blocked time per frame by engine call site (the caller of the engine's wait wrapper in the main module) and by the thread whose wake ended each wait, with the longest wait and the time from the wake to running
 DM_THROW_ZR	player	Show a momentary left-side Throw alias of native ZR, allowing an independent right camera finger
 DM_TOUCH_DIAG	diagnostic	`1` logs iOS virtual-controller ownership, press, release and layout decisions
 DM_TOUCH_HAPTICS	player	`0` turns off the light haptic tap when a touch control is pressed (on by default); launcher setting
