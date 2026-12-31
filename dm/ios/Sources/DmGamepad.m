@@ -581,6 +581,8 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
 static pad_slots g_slots;
 static GCController *g_held[DM_PLAYERS];   // the controller of each slot, kept alive while it holds it (the slot table keys on its pointer)
 static int g_merge;
+static dm_pad_triggers g_triggers[DM_PLAYERS];   // each player's analog triggers as ZL / ZR (pad_apple.h)
+static unsigned g_light_touches;
 static int32_t axis(float v) { return (int32_t)(fmaxf(-1.f, fminf(1.f, v)) * 32767); }
 static void read_pad(GCExtendedGamepad *g) {
     int p = g_merge ? 0 : pad_slot_of(&g_slots, (__bridge const void *)g.controller); if (p < 0) return;
@@ -588,7 +590,10 @@ static void read_pad(GCExtendedGamepad *g) {
     _Static_assert(DM_BTN_A == 1u << B_A && DM_BTN_B == 1u << B_B && DM_BTN_X == 1u << B_X && DM_BTN_Y == 1u << B_Y, "face button bits");
     uint64_t m = dm_pad_face(g);   // by position, a Nintendo pad by its labels
     #define K(btn, bit) if (btn.isPressed) m |= 1ull << bit
-    K(g.leftShoulder, B_L); K(g.rightShoulder, B_R); K(g.leftTrigger, B_ZL); K(g.rightTrigger, B_ZR);
+    K(g.leftShoulder, B_L); K(g.rightShoulder, B_R);
+    dm_pad_touch ended[2]; char line[240];
+    m |= dm_pad_triggers_read(g, &g_triggers[p], CACurrentMediaTime(), ended);   // from a share of the travel, not at a touch
+    for (int i = 0; i < 2; i++) if (dm_pad_touch_line(line, sizeof line, &g_light_touches, p + 1, i, &ended[i])) LOG("%s", line);
     K(g.buttonMenu, B_PLUS); if (g.buttonOptions) K(g.buttonOptions, B_MINUS);
     if (g.leftThumbstickButton) K(g.leftThumbstickButton, B_LS); if (g.rightThumbstickButton) K(g.rightThumbstickButton, B_RS);
     K(g.dpad.left, B_LEFT); K(g.dpad.up, B_UP); K(g.dpad.right, B_RIGHT); K(g.dpad.down, B_DOWN);
@@ -624,7 +629,7 @@ static BOOL pads_slotted(GCController *gone) {
         g_held[p].extendedGamepad.valueChangedHandler = nil;
         dm_motion_detach(g_held[p], p);   // player 1's: the phone's gyro (if on) takes over from its next sample
         dm_haptics_apple_controller(p, nil);
-        pad_slot_free(&g_slots, (__bridge const void *)g_held[p]); g_held[p] = nil;
+        pad_slot_free(&g_slots, (__bridge const void *)g_held[p]); g_held[p] = nil; g_triggers[p] = (dm_pad_triggers){0};
         dm_pad_set_player(p, 0, 0, 0, 0, 0);   // nothing stays pressed
     }
     for (GCController *c in now) if (c.extendedGamepad && c != gone && pad_slot_of(&g_slots, (__bridge const void *)c) < 0) {

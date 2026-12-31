@@ -290,6 +290,8 @@ DM_PAD	switch	`0` draws no touch control at all: every key, the sticks and the m
 DM_PAD_FORCE_FULL	player	`1` always shows the complete iOS touch-controller overlay, including every D-pad, face, shoulder, stick and utility control
 DM_PAD_KEEP_TOUCH	player	`1` keeps the complete touch controller visible and usable while a physical controller, keyboard or pointer is connected
 DM_PAD_MERGE	switch	`=1` on the Mac merges every controller into player 1, as before, instead of giving each controller a player of its own
+DM_PAD_TRIGGER	switch	`=<0..1>` is the share of an analog trigger's travel from which ZL / ZR count as pressed (default `0.2`; released below half of it); `0` takes GameController's own pressed state, which is on at the first touch. A digital trigger reads the same either way
+DM_PAD_TRIGGER_LOG	diagnostic	`=1` logs every press of an analog trigger with its deepest value and its length (`controller: player 1 pressed ZL … 62% of its travel at most`), and every touch that stayed below `DM_PAD_TRIGGER`, not only the first 16
 DM_PATCH_FRONT	switch	`=<bytes>`: the size of the patch area right before the module base for a long text (`BIG_TEXT`); set only by the rewriter's own rerun with the size it needs
 DM_PHONE_MOTION	switch	On iOS, whether the phone's own device motion drives player 1's six-axis sensor: `auto` (default) while no controller supplies fresh motion, `1` phone only, `0` never; each source keeps its own orientation
 DM_PICTURE_FIT	player	`fill` scales the 16:9 picture on the iPhone and iPad until it covers the screen in landscape and crops the edges (a portrait or tabletop split and a TV stay fitted); `fit` or unset, the largest 16:9 rectangle with black bars. Launcher and in-game menu setting

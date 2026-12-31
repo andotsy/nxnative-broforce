@@ -149,6 +149,24 @@ The game changes both vibration motors in every frame of an effect, each on a ca
 
 The host now sends a controller's level at most 30 times a second and keeps a failed channel for 3 s before it is released ([Controller rumble that fills the haptic server's ring](../../../docs/reference/services.md#controller-rumble-that-fills-the-haptic-servers-ring)). The host's tests cover it, and a 15-minute session with the controller confirmed it in the iPad's system log: 40 sends a second at most, no full ring, no crash of the service, and the motors off after every effect. A controller that is already buzzing stops when it is switched off and on again.
 
+### Controls
+
+The game's own button table (the gamepad map of its input library) has two buttons for two of its actions:
+
+| Action | Switch buttons | DualShock 4 |
+| --- | --- | --- |
+| Jump | B | cross |
+| Fire | Y, ZR | square, R2 |
+| Special | A, ZL | circle, L2 |
+| Melee | X | triangle |
+| Dash | L | L1 |
+| Flex | R | R1 |
+| Pause | Plus | Options |
+
+The special is therefore also on L2, directly under the finger that holds dash on L1, and GameController called an analog trigger pressed at the first touch. The host now takes ZL and ZR from 20% of a trigger's travel and logs the touches that stay below it ([Analog triggers pressed at a touch](../../../docs/reference/services.md#analog-triggers-pressed-at-a-touch)). With a DualShock 4 the player's fire presses on R2 go the whole travel (940 of 962 in 52 minutes), and eight touches of 2 to 20% were left out.
+
+A report that the special went off by itself, with dash held and fire pressed, started this. It is not explained: in 105 minutes of recorded play L2 was not touched once outside deliberate checks, and the report has not been reproduced.
+
 ### Device measurements
 
 With upload tracing enabled, look for `[bf-pass] reuse=1 queue=64 storeUnwritten=… inPassClear=…` at startup. Every 300 frames, `windowPasses` counts constrained passes, `windowSplits` counts exits for changed scissors, `windowClears` counts in-pass partial clears, `storesSkipped` and `storeSkippedMB` count attachments not written back, and `inPassClears` counts full clears kept in their pass. The `[bf-ends]` line names what closed the window's passes: the ten busiest `rp_end()` call sites (`L<line>` in `nvn_mtl_legacy.inc`, `u<line>` in `nvn_legacy_upload.inc`) and, for the fast path's own boundary, the command that forced it. A pass dump (`DM_NVN_PASSDUMP_EVERY`) carries the same call site per pass as a `w` line. With the larger queue enabled, `over32` counts uploads accepted beyond the original limit and `peakQueue` reports the highest occupancy. Compare `queueFull` rejections, passes per frame, GPU time and FPS at similar draw counts. A skipped assignment or additional queued upload does not necessarily save a pass.

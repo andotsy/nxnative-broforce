@@ -9,6 +9,7 @@
 #include "dm_input.h"
 #include "hle.h"
 #include "tv_remote.h"
+#include "pad_apple.h"
 #include <math.h>
 
 void front_tv_start(void);
@@ -35,8 +36,10 @@ static void controller_read(GCExtendedGamepad *p) {
     if (p.buttonY.pressed) b |= DM_BTN_X;
     if (p.leftShoulder.pressed) b |= DM_BTN_L;
     if (p.rightShoulder.pressed) b |= DM_BTN_R;
-    if (p.leftTrigger.pressed) b |= DM_BTN_ZL;
-    if (p.rightTrigger.pressed) b |= DM_BTN_ZR;
+    static dm_pad_triggers triggers; static unsigned light_touches;   // analog triggers as ZL / ZR: from a share of the travel, not at a touch (pad_apple.h)
+    dm_pad_touch ended[2]; char line[240];
+    b |= dm_pad_triggers_read(p, &triggers, CACurrentMediaTime(), ended);
+    for (int i = 0; i < 2; i++) if (dm_pad_touch_line(line, sizeof line, &light_touches, 1, i, &ended[i])) LOG("%s", line);
     if (p.leftThumbstickButton.pressed) b |= DM_BTN_LS;
     if (p.rightThumbstickButton.pressed) b |= DM_BTN_RS;
     if (p.buttonMenu.pressed) b |= DM_BTN_PLUS;
